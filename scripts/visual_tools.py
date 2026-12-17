@@ -55,7 +55,7 @@ from pathlib import Path
 # Avoid __pycache__ inside an installed (possibly read-only) skill directory.
 sys.dont_write_bytecode = True
 
-VERSION = "1.3.1"
+VERSION = "1.5.0"
 MAX_PIXELS = 60_000_000          # matches sciparse/pdf_engine raster guard
 DEFAULT_RENDER_DPI = 200
 DEFAULT_CROP_DPI = 220
@@ -711,86 +711,150 @@ def _is_valid_eq_tag(num: str) -> bool:
     return True
 
 
-def _detect_equation_bands_from_lines(W, H, lines, anchors, draw_boxes=None, margin=8.0):
-    """Shared tight vertical band detector around numbered display equations (works for PyMuPDF & Poppler)."""
-    y_min, y_max = H * 0.065, H * 0.925
+def _detect_equation_bands_from_lines(W, H, lines, anchors, draw_boxes=None, margin=14.0):
+    """Column-aware tight vertical band detector around numbered display equations (works for PyMuPDF & Poppler).
+
+    Uses relaxed header/footer limits (0.028..0.972 H) and column-scoped prose barriers so equations
+    at page top/bottom or in dual-column journals are not truncated by adjacent-column prose.
+    """
+    y_min, y_max = H * 0.028, H * 0.972
+    eff_margin = max(float(margin or 14.0), 14.0)
     content_xs = []
     for ln in lines:
         if ln["x1"] - ln["x0"] > 20:
             content_xs.extend([ln["x0"], ln["x1"]])
-    cx0 = max(6.0, min(content_xs) - 10.0) if content_xs else W * 0.08
-    cx1 = min(W - 6.0, max(content_xs) + 10.0) if content_xs else W * 0.94
+    cx0 = max(4.0, min(content_xs) - 12.0) if content_xs else W * 0.05
+    cx1 = min(W - 4.0, max(content_xs) + 12.0) if content_xs else W * 0.95
 
     if not anchors:
         return [{"eqs": [], "bbox": [cx0, y_min, cx1, y_max], "fallback_body": True}]
 
-    anchors.sort(key=lambda a: a[1])
-    anchor_ys = [(a[1], a[2]) for a in anchors]
+    anchors.sort(key=lambda a: (0 if a[4] <= W * 0.55 else 1, a[1]))
+    anchor_ys = [(a[1], a[2], a[3], a[4]) for a in anchors]
 
     prose_lines = []
     math_ops = set("=≈≤≥≠∑∏∫∂∇√∈∀∃")
+    page_num_re = re.compile(r"^[·\-—\s]*\d{1,4}[·\-—\s]*$")
     for ln in lines:
         if ln["pua"] > 0:
             continue
         if _EQ_NUM_ONLY_RE.match(ln["text"]):
             continue
-        if (ln["y1"] - ln["y0"]) > 22.0:
+        if (ln["y1"] < H * 0.055 or ln["y0"] > H * 0.945) and page_num_re.match(ln["text"]):
+            prose_lines.append(ln)
+            continue
+        if (ln["y1"] - ln["y0"]) > 24.0:
             continue
         lw = ln["x1"] - ln["x0"]
         is_caption = bool(re.match(r"^(?:图|表|Fig(?:ure)?\.?|Table)\s*\d", ln["text"], re.I))
-        is_zh_prose = (ln["cjk"] >= 7) or (ln["cjk"] >= 4 and lw >= W * 0.35 and not any(ch in math_ops for ch in ln["text"]))
-        is_en_prose = (ln["latin"] >= 32 and lw >= W * 0.45 and not any(ch in math_ops for ch in ln["text"]))
+        is_zh_prose = (ln["cjk"] >= 7) or (ln["cjk"] >= 4 and lw >= W * 0.30 and not any(ch in math_ops for ch in ln["text"]))
+        is_en_prose = (ln["latin"] >= 28 and lw >= W * 0.35 and not any(ch in math_ops for ch in ln["text"]))
         if is_caption or is_zh_prose or is_en_prose:
             ym = 0.5 * (ln["y0"] + ln["y1"])
-            if any(ay0 - 2.0 <= ym <= ay1 + 2.0 for ay0, ay1 in anchor_ys):
-                if not is_caption:
-                    continue
-            prose_lines.append(ln)
+            on_eq_row = False
+            for ay0, ay1, ax0, ax1 in anchor_ys:
+                if ay0 - 2.0 <= ym <= ay1 + 2.0:
+                    same_side = (ax1 <= W * 0.55 and ln["x0"] < W * 0.52) or (ax1 > W * 0.55 and ln["x1"] > W * 0.45)
+                    if same_side and not is_caption:
+                        on_eq_row = True
+                        break
+            if not on_eq_row:
+                prose_lines.append(ln)
+
+    left_prose_objs = [p for p in prose_lines if p["x1"] <= W * 0.53 and (p["x1"] - p["x0"]) >= W * 0.18]
+    right_prose_objs = [p for p in prose_lines if p["x0"] >= W * 0.47 and (p["x1"] - p["x0"]) >= W * 0.18]
+    is_two_col = (len(left_prose_objs) >= 2 and len(right_prose_objs) >= 2)
+    gutter_x = 0.5 * W
+    if is_two_col:
+        left_edges = [p["x1"] for p in left_prose_objs] + [a[4] for a in anchors if a[4] <= W * 0.55]
+        l_max = max(left_edges)
+        r_min = min(p["x0"] for p in right_prose_objs)
+        if l_max >= W * 0.42 and r_min <= W * 0.58 and l_max < r_min + 12.0:
+            gutter_x = 0.5 * (l_max + r_min)
 
     draw_boxes = draw_boxes or []
     raw_bands = []
     for eq_num, ay0, ay1, ax0, ax1 in anchors:
-        above = [p["y1"] for p in prose_lines if p["y1"] <= ay0 + 2.0 and (ay0 - p["y1"]) <= 240.0]
-        below = [p["y0"] for p in prose_lines if p["y0"] >= ay1 - 2.0 and (p["y0"] - ay1) <= 240.0]
-        zone_y0 = max(y_min, max(above) + 1.5) if above else max(y_min, ay0 - 75.0)
-        zone_y1 = min(y_max, min(below) - 1.5) if below else min(y_max, ay1 + 75.0)
+        if is_two_col and ax1 <= gutter_x + 28.0:
+            col_x0, col_x1 = max(4.0, cx0), min(W * 0.56, max(ax1 + 8.0, gutter_x - 1.0))
+        elif is_two_col and ax1 > gutter_x + 28.0:
+            crosses_gutter = any(
+                ln not in prose_lines
+                and ln["x0"] < gutter_x - 12.0 and ln["x1"] > gutter_x + 12.0
+                and ln["y1"] >= ay0 - 20.0 and ln["y0"] <= ay1 + 20.0
+                for ln in lines
+            ) or any(
+                dx0 < gutter_x - 12.0 and dx1 > gutter_x + 12.0 and (dx1 - dx0) < W * 0.88
+                and dy1 >= ay0 - 20.0 and dy0 <= ay1 + 20.0
+                for dx0, dy0, dx1, dy1 in draw_boxes
+            )
+            if crosses_gutter:
+                col_x0, col_x1 = cx0, cx1
+            else:
+                col_x0, col_x1 = max(gutter_x + 2.0, cx0), min(W - 4.0, cx1)
+        else:
+            col_x0, col_x1 = cx0, cx1
+
+        def _in_col(x0, x1):
+            return min(x1, col_x1) - max(x0, col_x0) > 6.0
+
+        col_prose = [p for p in prose_lines if _in_col(p["x0"], p["x1"])]
+        above = [p["y1"] for p in col_prose if p["y1"] <= ay0 + 2.0 and (ay0 - p["y1"]) <= 320.0]
+        below = [p["y0"] for p in col_prose if p["y0"] >= ay1 - 2.0 and (p["y0"] - ay1) <= 320.0]
+        zone_y0 = max(y_min, max(above) + 1.0) if above else y_min
+        zone_y1 = min(y_max, min(below) - 1.0) if below else y_max
 
         ys = [ay0, ay1]
+        band_x0, band_x1 = col_x0, col_x1
         for ln in lines:
-            if ln in prose_lines:
+            if ln in prose_lines or not _in_col(ln["x0"], ln["x1"]):
                 continue
-            if ln["y1"] >= zone_y0 - 1.0 and ln["y0"] <= zone_y1 + 1.0:
+            if ln["y1"] >= zone_y0 - 2.0 and ln["y0"] <= zone_y1 + 2.0:
                 ys.extend([ln["y0"], ln["y1"]])
         for dx0, dy0, dx1, dy1 in draw_boxes:
-            if dy0 >= zone_y0 - 1.0 and dy1 <= zone_y1 + 1.0 and (dx1 - dx0) < W * 0.85:
+            if _in_col(dx0, dx1) and dy0 >= zone_y0 - 2.0 and dy1 <= zone_y1 + 2.0 and (dx1 - dx0) < W * 0.88:
                 ys.extend([dy0, dy1])
+                if dx0 >= 8.0 and (col_x0 - 16.0) <= dx0 < band_x0:
+                    band_x0 = dx0
+                if dx1 <= W - 8.0 and band_x1 < dx1 <= (col_x1 + 16.0):
+                    band_x1 = dx1
 
-        # Clamp margin inside [zone_y0, zone_y1] so adjacent prose lines never bleed into strip edges
-        by0 = max(zone_y0, min(ys) - float(margin))
-        by1 = min(zone_y1, max(ys) + float(margin))
-        if by1 - by0 > H * 0.58:
-            by0 = max(zone_y0, ay0 - 150.0)
-            by1 = min(zone_y1, ay1 + 150.0)
-        raw_bands.append({"eqs": [eq_num], "bbox": [cx0, by0, cx1, by1], "fallback_body": False})
+        by0 = max(y_min, min(ys) - eff_margin)
+        by1 = min(y_max, max(ys) + eff_margin)
+        if above:
+            by0 = max(max(above) - 2.0, by0)
+        if below:
+            by1 = min(min(below) + 2.0, by1)
+        if by1 - by0 > H * 0.72:
+            by0 = max(y_min, ay0 - 180.0)
+            by1 = min(y_max, ay1 + 180.0)
+        raw_bands.append({"eqs": [eq_num], "bbox": [max(4.0, band_x0 - 6.0), by0, min(W - 4.0, band_x1 + 6.0), by1], "fallback_body": False})
 
     merged = []
     for b in raw_bands:
-        if merged and b["bbox"][1] <= merged[-1]["bbox"][3] + 12.0:
+        if merged:
             prev = merged[-1]
-            prev["bbox"][1] = min(prev["bbox"][1], b["bbox"][1])
-            prev["bbox"][3] = max(prev["bbox"][3], b["bbox"][3])
-            for e in b["eqs"]:
-                if e not in prev["eqs"]:
-                    prev["eqs"].append(e)
-        else:
-            merged.append(b)
+            pb = prev["bbox"]
+            cb = b["bbox"]
+            x_ov = min(pb[2], cb[2]) - max(pb[0], cb[0])
+            min_w = max(1.0, min(pb[2] - pb[0], cb[2] - cb[0]))
+            if (x_ov / min_w) >= 0.35 and cb[1] <= pb[3] + 16.0 and cb[3] >= pb[1] - 16.0:
+                pb[0] = min(pb[0], cb[0])
+                pb[1] = min(pb[1], cb[1])
+                pb[2] = max(pb[2], cb[2])
+                pb[3] = max(pb[3], cb[3])
+                for e in b["eqs"]:
+                    if e not in prev["eqs"]:
+                        prev["eqs"].append(e)
+                continue
+        merged.append(b)
     return merged
 
 
-def _detect_page_equation_bands(page, margin=8.0):
+def _detect_page_equation_bands(page, margin=14.0):
     """Locate tight vertical bands around numbered display equations on one PyMuPDF page."""
     W, H = float(page.rect.width), float(page.rect.height)
-    y_min, y_max = H * 0.065, H * 0.925
+    y_min, y_max = H * 0.028, H * 0.972
     raw = page.get_text("dict")
     lines = []
     anchors = []
@@ -818,7 +882,7 @@ def _detect_page_equation_bands(page, margin=8.0):
 
             m = _EQ_NUM_ONLY_RE.match(txt)
             if m and _is_valid_eq_tag(m.group(1)):
-                in_right = (bx1 >= W * 0.66) or (W * 0.40 <= bx1 <= W * 0.53)
+                in_right = (bx1 >= W * 0.66) or (W * 0.40 <= bx1 <= W * 0.55)
                 if in_right:
                     anchors.append((m.group(1), by0, by1, bx0, bx1))
                     continue
@@ -829,14 +893,15 @@ def _detect_page_equation_bands(page, margin=8.0):
                 if m2 and _is_valid_eq_tag(m2.group(1)):
                     lx0, ly0, lx1, ly1 = [float(v) for v in last["bbox"]]
                     prev_x1 = float(spans[-2]["bbox"][2])
-                    if lx1 >= W * 0.68 and (lx0 - prev_x1) >= 16.0:
+                    in_right = (lx1 >= W * 0.66) or (W * 0.40 <= lx1 <= W * 0.55)
+                    if in_right and (lx0 - prev_x1) >= 10.0:
                         anchors.append((m2.group(1), ly0, ly1, lx0, lx1))
 
     draw_boxes = []
     try:
         for dr in page.get_drawings() or []:
             r = dr.get("rect")
-            if r is not None and r.y1 >= y_min and r.y0 <= y_max and (r.y1 - r.y0) < H * 0.35:
+            if r is not None and r.y1 >= y_min and r.y0 <= y_max and (r.y1 - r.y0) < H * 0.38:
                 draw_boxes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
     except Exception:
         draw_boxes = []
@@ -844,7 +909,7 @@ def _detect_page_equation_bands(page, margin=8.0):
     return _detect_equation_bands_from_lines(W, H, lines, anchors, draw_boxes=draw_boxes, margin=margin)
 
 
-def _detect_page_equation_bands_poppler(pdf_path, pno, password=None, margin=8.0):
+def _detect_page_equation_bands_poppler(pdf_path, pno, password=None, margin=14.0):
     """Locate tight equation bands via Poppler pdftotext -bbox-layout when PyMuPDF is absent (e.g., cloud sandbox)."""
     import xml.etree.ElementTree as ET
     exe = find_tool("pdftotext")
@@ -868,7 +933,7 @@ def _detect_page_equation_bands_poppler(pdf_path, pno, password=None, margin=8.0
         return None, None, []
     W = float(page_el.attrib.get("width", 595.0))
     H = float(page_el.attrib.get("height", 842.0))
-    y_min, y_max = H * 0.065, H * 0.925
+    y_min, y_max = H * 0.028, H * 0.972
     lines = []
     anchors = []
 
@@ -1533,9 +1598,14 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
         if note_page_render(pno, "full_page", reasons, None, f"page-{pno:04d}"):
             page_items += 1
 
-    # ---- class 2: figures / caption-only regions
+    # ---- class 2: figures / caption-only regions (with full-page safety guard for multi-figure & dual-column multi-panel pages)
     figure_items = 0
-    all_figs = [f for f in (doc.get("figures") or []) if isinstance(f, dict) and isinstance(f.get("page"), int)]
+    full_fig_list = [f for f in (doc.get("figures") or []) if isinstance(f, dict) and isinstance(f.get("page"), int)]
+    figs_per_page = defaultdict(int)
+    for f in full_fig_list:
+        figs_per_page[f["page"]] += 1
+
+    all_figs = list(full_fig_list)
     omitted_figs = []
     if max_fig_pngs == 0:
         omitted_figs = [str(f.get("id") or f"p{f['page']}") for f in all_figs]
@@ -1544,52 +1614,105 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
         omitted_figs = [str(f.get("id") or f"p{f['page']}") for f in all_figs[max_fig_pngs:]]
         all_figs = all_figs[:max_fig_pngs]
     manifest["omitted_figures"] = omitted_figs
+
+    multi_panel_kw = re.compile(r"(?:[（(]\s*[a-zA-Z]\d?\s*[）)]|子图|三维|分岔|相图|时域|频谱|多面板)", re.I)
+    shared_fig_page_cache = {}  # pno -> (path_str, file_name, info)
+
     for fig in all_figs:
         fid = str(fig.get("id") or f"figure-{figure_items + 1}")
         label = fig.get("label") or fid
+        pno = fig["page"]
+        pi = pages.get(pno) or {}
+        W = float(pi.get("width") or 612.0)
+        H = float(pi.get("height") or 792.0)
+        cols = int(pi.get("columns") or 1)
         box, scope, method, notes = estimate_figure_region(fig, pages, blocks_by_page, by_id)
+        cap_txt = str(fig.get("caption") or "")
+        cap_box = fig.get("caption_bbox")
+
+        # Detect cross-page figure risk (caption sits near top of page with very small panel area above it)
+        cross_page_prev = None
+        if isinstance(cap_box, (list, tuple)) and len(cap_box) == 4 and pno > 1:
+            if float(cap_box[1]) < H * 0.22 and (box is None or (box[3] - box[1]) < H * 0.22):
+                cross_page_prev = pno - 1
+                notes.append(f"caption sits near top of page {pno}; panels may continue from page {pno - 1}")
+
+        # Safety guard: avoid half-cropped / cross-figure mixed crops on multi-figure or dual-column multi-panel pages
+        use_safe_full_page = False
+        if figs_per_page[pno] >= 2:
+            use_safe_full_page = True
+            notes.append(f"page {pno} contains {figs_per_page[pno]} figures; rendered full page to avoid cross-figure cropping or axis loss")
+        elif cols >= 2 and box is not None and (box[2] - box[0]) < W * 0.72 and multi_panel_kw.search(cap_txt):
+            use_safe_full_page = True
+            notes.append("multi-panel figure on dual-column page with narrow crop; rendered full page to avoid panel truncation")
+
         reasons = [f"figure entry {fid}" + (f" ({label})" if label else ""),
                    "graphical region has no machine-readable structure and must be reviewed visually"]
-        tag = f"figure-{re.sub(r'[^A-Za-z0-9_.-]+', '_', fid)}-p{fig['page']}"
-        target = fb_dir / f"{tag}.png"
+        tag = f"figure-{re.sub(r'[^A-Za-z0-9_.-]+', '_', fid)}-p{pno}"
 
-        rendered_scope = "region" if box else "full_page"
-        try:
-            info = render_region(pdf_path, fig["page"], target, dpi=dpi,
-                                 bbox=box, password=password, backend=backend, doc_pages=pages)
-        except VisualError as exc:
-            if box is not None:
-                # a bad crop must never lose the evidence: retry the whole page
-                try:
-                    info = render_region(pdf_path, fig["page"], target, dpi=dpi,
-                                         bbox=None, password=password, backend=backend, doc_pages=pages)
-                    rendered_scope = "full_page"
-                    notes.append(f"crop failed ({exc.code}); fell back to a full-page render")
-                except VisualError as exc2:
-                    manifest["failures"].append({"kind": "figure", "figure": fid, "page": fig["page"],
-                                                 "code": exc2.code, "message": str(exc2)})
-                    manifest["unresolved"].append({"figure": fid, "page": fig["page"],
-                                                   "why": f"could not render region or page: {exc2}"})
-                    if progress:
-                        progress(f"{fid}: render failed ({exc2.code})")
-                    continue
+        if use_safe_full_page:
+            if pno in shared_fig_page_cache:
+                rel_path, fname, info = shared_fig_page_cache[pno]
             else:
-                manifest["failures"].append({"kind": "figure", "figure": fid, "page": fig["page"],
-                                             "code": exc.code, "message": str(exc)})
-                manifest["unresolved"].append({"figure": fid, "page": fig["page"],
-                                               "why": f"could not render page: {exc}"})
-                if progress:
-                    progress(f"{fid}: render failed ({exc.code})")
-                continue
-        if rendered_scope == "full_page" and box is None:
-            notes.append("no reliable region estimate; the whole page was rendered for review")
+                pg_tag = f"page-figs-p{pno:04d}"
+                pg_target = fb_dir / f"{pg_tag}.png"
+                try:
+                    info = render_region(pdf_path, pno, pg_target, dpi=max(int(dpi), 200),
+                                         bbox=None, password=password, backend=backend, doc_pages=pages)
+                    rel_path = pg_target.relative_to(out_dir).as_posix()
+                    fname = pg_target.name
+                    shared_fig_page_cache[pno] = (rel_path, fname, info)
+                except VisualError as exc:
+                    manifest["failures"].append({"kind": "figure", "figure": fid, "page": pno,
+                                                 "code": exc.code, "message": str(exc)})
+                    manifest["unresolved"].append({"figure": fid, "page": pno,
+                                                   "why": f"could not render full figure page: {exc}"})
+                    continue
+            rendered_scope = "full_page_safe"
+            box_out = None
+            file_out = fname
+            path_out = rel_path
+        else:
+            target = fb_dir / f"{tag}.png"
+            rendered_scope = "region" if box else "full_page"
+            try:
+                info = render_region(pdf_path, pno, target, dpi=dpi,
+                                     bbox=box, password=password, backend=backend, doc_pages=pages)
+            except VisualError as exc:
+                if box is not None:
+                    try:
+                        info = render_region(pdf_path, pno, target, dpi=dpi,
+                                             bbox=None, password=password, backend=backend, doc_pages=pages)
+                        rendered_scope = "full_page"
+                        notes.append(f"crop failed ({exc.code}); fell back to a full-page render")
+                    except VisualError as exc2:
+                        manifest["failures"].append({"kind": "figure", "figure": fid, "page": pno,
+                                                     "code": exc2.code, "message": str(exc2)})
+                        manifest["unresolved"].append({"figure": fid, "page": pno,
+                                                       "why": f"could not render region or page: {exc2}"})
+                        if progress:
+                            progress(f"{fid}: render failed ({exc2.code})")
+                        continue
+                else:
+                    manifest["failures"].append({"kind": "figure", "figure": fid, "page": pno,
+                                                 "code": exc.code, "message": str(exc)})
+                    manifest["unresolved"].append({"figure": fid, "page": pno,
+                                                   "why": f"could not render page: {exc}"})
+                    if progress:
+                        progress(f"{fid}: render failed ({exc.code})")
+                    continue
+            if rendered_scope == "full_page" and box is None:
+                notes.append("no reliable region estimate; the whole page was rendered for review")
+            box_out = box if rendered_scope == "region" else None
+            file_out = target.name
+            path_out = target.relative_to(out_dir).as_posix()
 
-        manifest["items"].append({
+        item_entry = {
             "id": tag,
             "kind": "figure",
             "figure_id": fid,
             "label": label,
-            "page": fig["page"],
+            "page": pno,
             "caption": fig.get("caption"),
             "caption_block": fig.get("caption_block"),
             "caption_bbox": fig.get("caption_bbox"),
@@ -1597,35 +1720,83 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
             "render_scope": rendered_scope,
             "region_scope": scope,
             "method": method,
-            "bbox": box,
+            "bbox": box_out,
             "notes": notes,
-            "file": target.name,
-            "path": target.relative_to(out_dir).as_posix(),
+            "file": file_out,
+            "path": path_out,
             "image": info,
-            "evidence_hint": "Check the complete figure (all panels, axes, units, legend) against this image; cite the figure number and page cleanly.",
-        })
+            "evidence_hint": "Check the complete figure (all panels, axes, units, legend) against this image; if any crop looks clipped or mis-numbered, render the full page.",
+        }
+        if cross_page_prev is not None:
+            item_entry["cross_page_prev"] = cross_page_prev
+        manifest["items"].append(item_entry)
         figure_items += 1
         if progress:
-            progress(f"{fid}: wrote {target.name} ({rendered_scope})")
+            progress(f"{fid}: wrote {file_out} ({rendered_scope})")
 
-    # ---- class 3: image/graphic tables that could not be extracted into text rows (e.g., Nature Extended Data Table 1, vector tables)
+    # ---- class 3: graphic tables AND Chinese three-line / decimal-risk / collapsed tables (visual verification PNGs)
     table_items = 0
+    max_tbl_pngs = 8 if (max_fig_pngs is not None and max_fig_pngs > 0) else 40
+    shared_tbl_page_cache = {}  # pno -> (path_str, file_name, info)
+    tbls_per_page = defaultdict(int)
+    verify_tables = []
     for tbl in (doc.get("tables") or []):
         if not isinstance(tbl, dict) or not isinstance(tbl.get("page"), int):
             continue
-        if not str(tbl.get("method") or "").startswith("image_or_graphic_table"):
-            continue
+        is_graphic = str(tbl.get("method") or "").startswith("image_or_graphic_table")
+        if is_graphic or tbl.get("needs_visual_verify"):
+            verify_tables.append((tbl, is_graphic))
+            tbls_per_page[tbl["page"]] += 1
+
+    for tbl, is_graphic in verify_tables[:max_tbl_pngs]:
         tid = str(tbl.get("id") or f"T{table_items + 1}")
         pno = tbl["page"]
-        tag = f"table-{re.sub(r'[^A-Za-z0-9_.-]+', '_', tid)}-p{pno}"
-        target = fb_dir / f"{tag}.png"
+        pi = pages.get(pno) or {}
+        W = float(pi.get("width") or 612.0)
+        H = float(pi.get("height") or 792.0)
         eff_table_dpi = int(table_dpi or DEFAULT_TABLE_DPI)
-        try:
-            info = render_region(pdf_path, pno, target, dpi=eff_table_dpi, bbox=None,
-                                 password=password, backend=backend, doc_pages=pages)
-        except VisualError as exc:
-            manifest["failures"].append({"kind": "table", "table": tid, "page": pno, "code": exc.code, "message": str(exc)})
-            continue
+        tbbox = tbl.get("bbox")
+        has_box = isinstance(tbbox, (list, tuple)) and len(tbbox) == 4 and (float(tbbox[3]) - float(tbbox[1])) > 12
+
+        use_full_pg = is_graphic or (not has_box) or (tbls_per_page[pno] >= 2) or ((float(tbbox[3]) - float(tbbox[1])) > H * 0.62)
+        if use_full_pg:
+            if pno in shared_tbl_page_cache:
+                rel_path, fname, info = shared_tbl_page_cache[pno]
+            else:
+                pg_tag = f"table-page-p{pno:04d}"
+                pg_target = fb_dir / f"{pg_tag}.png"
+                try:
+                    info = render_region(pdf_path, pno, pg_target, dpi=eff_table_dpi, bbox=None,
+                                         password=password, backend=backend, doc_pages=pages)
+                    rel_path = pg_target.relative_to(out_dir).as_posix()
+                    fname = pg_target.name
+                    shared_tbl_page_cache[pno] = (rel_path, fname, info)
+                except VisualError as exc:
+                    manifest["failures"].append({"kind": "table", "table": tid, "page": pno, "code": exc.code, "message": str(exc)})
+                    continue
+            render_scope = "full_page"
+            crop_box = None
+            tag = f"table-{re.sub(r'[^A-Za-z0-9_.-]+', '_', tid)}-p{pno}"
+        else:
+            crop_box = [
+                round(W * 0.025, 1),
+                round(max(H * 0.02, float(tbbox[1]) - 68.0), 1),
+                round(W * 0.975, 1),
+                round(min(H * 0.98, float(tbbox[3]) + 82.0), 1),
+            ]
+            tag = f"table-{re.sub(r'[^A-Za-z0-9_.-]+', '_', tid)}-p{pno}"
+            target = fb_dir / f"{tag}.png"
+            try:
+                info = render_region(pdf_path, pno, target, dpi=eff_table_dpi, bbox=crop_box,
+                                     password=password, backend=backend, doc_pages=pages)
+                rel_path = target.relative_to(out_dir).as_posix()
+                fname = target.name
+                render_scope = "table_band"
+            except VisualError as exc:
+                manifest["failures"].append({"kind": "table", "table": tid, "page": pno, "code": exc.code, "message": str(exc)})
+                continue
+
+        why = tbl.get("verify_reason") or ("image/graphic table" if is_graphic else "visual verification recommended")
         manifest["items"].append({
             "id": tag,
             "kind": "table",
@@ -1634,16 +1805,16 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
             "page": pno,
             "caption": tbl.get("caption"),
             "caption_block": tbl.get("caption_block"),
-            "reason": [f"table {tid} is rendered as an image or vector graphic; inspect PNG directly"],
-            "render_scope": "full_page",
-            "bbox": None,
-            "file": target.name,
-            "path": target.relative_to(out_dir).as_posix(),
+            "reason": [f"table {tid} visual verification ({why}); verify exact decimals, columns and table footnotes against PNG"],
+            "render_scope": render_scope,
+            "bbox": crop_box,
+            "file": fname,
+            "path": rel_path,
             "image": info,
         })
         table_items += 1
         if progress:
-            progress(f"{tid}: wrote {target.name} (graphic table full_page)")
+            progress(f"{tid}: wrote {fname} ({render_scope})")
 
     manifest["counts"] = {"pages": page_items, "figures": figure_items, "tables": table_items,
                           "items": len(manifest["items"]), "failures": len(manifest["failures"])}
