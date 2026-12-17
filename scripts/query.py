@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""query.py - fast evidence search and deterministic quote verification for paper-glance-deep-read.
+
+Usage:
+  python query.py DOC_DIR "keywords" [-k 8] [--type paragraph,caption,table_text]
+  python query.py DOC_DIR --block p3.b7 [--ctx 1]
+  python query.py DOC_DIR --page 3
+  python query.py DOC_DIR --section "3.2"
+  python query.py DOC_DIR --table T2
+  python query.py DOC_DIR --outline | --figures | --tables | --equations | --refs
+  python query.py DOC_DIR --regex "\\d+(\\.\\d+)?%"
+  python query.py DOC_DIR --verify-quote "exact snippet" [--page 5] [--block p5.b12]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from collections import Counter
+
+sys.dont_write_bytecode = True
+
+STOP = set(
+    "a an the of and or in on for to with by from as at is are was were be been "
+    "this that these those we our it its which using use used than then into via per not no".split()
+)
+
+
+def utf8_stdio():
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def toks(s: str):
+    s = s.lower()
+    words = re.findall(r"[a-z0-9]+(?:[.\-][a-z0-9]+)*|[α-ωΑ-Ω]", s)
+    cjk = re.findall(r"[\u4e00-\u9fff]", s)
+    out = [w for w in words if w not in STOP]
+    out += [cjk[i] + cjk[i + 1] for i in range(len(cjk) - 1)] or cjk
+    return out
+
+
+def norm_quote(s: str) -> str:
+    s = (s or "").lower()
+    s = re.sub(r"[\s\u3000]+", "", s)
+    s = re.sub(r"[，。、；：！？“”‘’\"'`()（）\[\]【】—–\-·,.;:!?]", "", s)
+    return s
+
+
+def load(p: str):
+    if os.path.isdir(p):
+        p = os.path.join(p, "doc.json")
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def show(b, width=None):
+    t = b.get("rich") or b["text"]
+    if width and len(t) > width:
+        t = t[:width] + " …"
+    sec = f" §{b['section'][:60]}" if b.get("section") else ""
+    fl = f" ⚠{','.join(b['flags'])}" if b.get("flags") else ""
+    return f"[第 {b['page']} 页] ({b['type']}{sec}){fl} {t}"
+
+
+def verify_quote(doc, quote: str, page: int | None = None, block_id: str | None = None):
+    q_raw = (quote or "").strip()
+    q_norm = norm_quote(q_raw)
+    if not q_raw:
+        print("STATUS: NOT_FOUND (empty quote)")
+        return
+
+    blocks = doc.get("blocks", [])
+    tables = doc.get("tables", [])
+
+    candidates = blocks
+    if block_id:
+        bid = block_id.strip("[]")
+        candidates = [b for b in blocks if b.get("id") == bid]
+    elif page is not None:
+        candidates = [b for b in blocks if b.get("page") == page]
+
+    # 1. Exact substring match in scoped candidates
+    for b in candidates:
+        txt = b.get("text") or ""
+        if q_raw in txt:
+            print(f"STATUS: EXACT_MATCH | page={b['page']} | block=[{b['id']}] | type={b['type']}")
+            print(show(b, 400))
+            return
+
+    # 2. Normalized whitespace/punctuation match in scoped candidates
+    if q_norm:
+        for b in candidates:
+            if q_norm in norm_quote(b.get("text") or ""):
+                print(f"STATUS: NORMALIZED_MATCH | page={b['page']} | block=[{b['id']}] | type={b['type']}")
+                print(show(b, 400))
+                return
+
+    # 3. Table markdown check (scoped by page if set)
+    for t in tables:
+        if page is not None and t.get("page") != page:
+            continue
+        md = t.get("markdown") or ""
+        if q_raw in md:
+            print(f"STATUS: EXACT_MATCH | page={t['page']} | table={t['id']}")
+            return
+        if q_norm and q_norm in norm_quote(md):
+            print(f"STATUS: NORMALIZED_MATCH | page={t['page']} | table={t['id']}")
+            return
+
+    # 4. If scoped failed, check entire document to detect wrong page/block number
+    if block_id or page is not None:
+        for b in blocks:
+            txt = b.get("text") or ""
+            if q_raw in txt or (q_norm and q_norm in norm_quote(txt)):
+                print(
+                    f"STATUS: MATCH_OTHER_LOCATION | requested_page={page} requested_block={block_id} "
+                    f"-> actual page={b['page']} block=[{b['id']}]"
+                )
+                print(show(b, 400))
+                return
+
+    # 5. Closest block suggestions via token overlap
+    qt = set(toks(q_raw))
+    scored = []
+    if qt:
+        for b in blocks:
+            bt = set(toks(b.get("text") or ""))
+            if not bt:
+                continue
+            ov = len(qt & bt) / len(qt)
+            if ov >= 0.3:
+                scored.append((ov, b))
+    scored.sort(key=lambda x: -x[0])
+    print("STATUS: NOT_FOUND")
+    if scored:
+        print("CLOSEST_SUGGESTIONS:")
+        for ov, b in scored[:3]:
+            print(f"  overlap={ov:.2f} page={b['page']} " + show(b, 260))
+
+
+def main():
+    utf8_stdio()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("doc")
+    ap.add_argument("query", nargs="?")
+    ap.add_argument("-k", type=int, default=8)
+    ap.add_argument("--type", default=None)
+    ap.add_argument("--block", action="append")
+    ap.add_argument("--ctx", type=int, default=0)
+    ap.add_argument("--page", type=int)
+    ap.add_argument("--section")
+    ap.add_argument("--table")
+    ap.add_argument("--regex")
+    ap.add_argument("--verify-quote")
+    ap.add_argument("--width", type=int, default=600)
+    for f in ("outline", "figures", "equations", "refs", "tables"):
+        ap.add_argument(f"--{f}", action="store_true")
+    a = ap.parse_args()
+    d = load(a.doc)
+
+    if a.verify_quote is not None:
+        bid = a.block[0] if a.block else None
+        verify_quote(d, a.verify_quote, page=a.page, block_id=bid)
+        return
+
+    blocks = d.get("blocks", [])
+    idx = {b["id"]: i for i, b in enumerate(blocks)}
+    if a.block:
+        for bid in a.block:
+            bid = bid.strip("[]")
+            if bid not in idx:
+                print(f"{bid}: NOT FOUND")
+                continue
+            i = idx[bid]
+            for j in range(max(0, i - a.ctx), min(len(blocks), i + a.ctx + 1)):
+                print(show(blocks[j]) + f"  bbox={blocks[j]['bbox']}")
+        return
+    if a.page:
+        for b in blocks:
+            if b["page"] == a.page:
+                print(show(b, a.width))
+        for t in d.get("tables", []):
+            if t["page"] == a.page:
+                print(f"TABLE {t['id']} {t.get('caption', '')}\n{t['markdown']}")
+        return
+    if a.section:
+        for b in blocks:
+            if b.get("section", "").split(" > ")[-1].startswith(a.section) or a.section in b.get("section", ""):
+                print(show(b, a.width))
+        return
+    if a.table:
+        for t in d.get("tables", []):
+            if t["id"].lower() == a.table.lower() or (t.get("caption") or "").lower().startswith(a.table.lower()):
+                print(f"{t['id']} page {t['page']} bbox {t['bbox']} {t['n_rows']}x{t['n_cols']} method={t.get('method')}")
+                print(f"caption: {t.get('caption')} [{t.get('caption_block')}]")
+                if t.get("rowspans"):
+                    print(f"rowspans: {t['rowspans']}")
+                print(t["markdown"])
+        return
+    if a.outline:
+        for o in d.get("outline", []):
+            pp = f" (印刷页 {o['printed_page']})" if o.get("printed_page") else ""
+            print(f"{'  ' * (max(1, o.get('level', 1)) - 1)}{o['title']}  [{o['block']}] p{o['page']}{pp}")
+        return
+    if a.figures:
+        for f in d.get("figures", []):
+            img = f"  img={f['fallback_image']}" if f.get("fallback_image") else ""
+            cap = (f.get("caption") or "")[:240]
+            print(f"{f['id']} p{f['page']} [{f.get('caption_block')}]{img} | {cap}")
+        return
+    if a.tables:
+        for t in d.get("tables", []):
+            print(f"{t['id']} p{t['page']} {t['n_rows']}x{t['n_cols']} [{t.get('caption_block')}] {(t.get('caption') or '(no caption found)')[:200]}")
+        return
+    if a.equations:
+        for e in d.get("equations", []):
+            print(f"[{e['id']}] p{e['page']} ({e['number'] or '-'}) {e.get('rich') or e['text']}")
+        return
+    if a.refs:
+        for r in d.get("references", []):
+            print(f"[{r['block']}] {r['text'][:300]}")
+        return
+    types = set(a.type.split(",")) if a.type else None
+    pool = [b for b in blocks if not types or b["type"] in types]
+    if a.regex:
+        rx = re.compile(a.regex, re.I)
+        n = 0
+        for b in pool:
+            for m in rx.finditer(b["text"]):
+                s = max(0, m.start() - 150)
+                print(f"[{b['id']}] ({b['type']}) …{b['text'][s:m.end() + 150]}…")
+                n += 1
+        for t in d.get("tables", []):
+            if rx.search(t["markdown"]):
+                print(f"TABLE {t['id']} p{t['page']} matches; use --table {t['id']}")
+        print(f"{n} hits")
+        return
+    if not a.query:
+        ap.print_help()
+        return
+    q = toks(a.query)
+    docs = [toks(b["text"]) for b in pool]
+    N = len(docs) or 1
+    avg = sum(len(x) for x in docs) / N
+    df = Counter()
+    for x in docs:
+        df.update(set(x))
+    scores = []
+    phrase = a.query.lower().strip()
+    nums = re.findall(r"\d+(?:\.\d+)?", a.query)
+    for b, x in zip(pool, docs):
+        tf = Counter(x)
+        s = 0.0
+        for w in q:
+            if w in tf:
+                idf = math.log(1 + (N - df[w] + 0.5) / (df[w] + 0.5))
+                s += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (0.25 + 0.75 * len(x) / max(1, avg)))
+        low = b["text"].lower()
+        if len(phrase) > 6 and phrase in low:
+            s += 5
+        for n_ in nums:
+            if re.search(r"(?<![\d.])" + re.escape(n_) + r"(?![\d])", b["text"]):
+                s += 2
+        if b["type"] in ("heading", "caption"):
+            s *= 1.15
+        if s > 0:
+            scores.append((s, b))
+    scores.sort(key=lambda t: -t[0])
+    for s, b in scores[:a.k]:
+        print(f"{s:5.1f} " + show(b, a.width))
+    tq = set(q)
+    th = []
+    for t in d.get("tables", []):
+        tt = set(toks(t["markdown"] + " " + (t.get("caption") or "")))
+        hit = len(tq & tt)
+        if hit and hit >= max(1, (len(tq) + 1) // 2):
+            th.append((hit, t))
+    th.sort(key=lambda x: -x[0])
+    for hit, t in th[:4]:
+        print(f"  TABLE {t['id']} p{t['page']} matches {hit}/{len(tq)} terms: {(t.get('caption') or '')[:120]} -> query.py --table {t['id']}")
+    if not scores:
+        print("no hits; try synonyms, --regex, or read doc.md around the relevant section")
+
+
+if __name__ == "__main__":
+    main()
