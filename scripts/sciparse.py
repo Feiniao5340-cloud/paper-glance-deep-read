@@ -947,21 +947,32 @@ def mark_figure_regions(blocks, body_size):
 
 
 def split_references(blocks):
-    """Split reference-list blocks into single entries."""
+    """Split reference-list blocks into single entries without over-splitting wrapped lines."""
+    explicit_pat = re.compile(
+        r"^\s*(\[\d{1,4}\]|\d{1,3}[.)]\s+|\[[A-Za-z][A-Za-z+\-]*\d{2,4}[a-z]?\]|[A-Z]\d{1,3}[.)]\s+)"
+    )
     out = []
     for b in blocks:
         if b["type"] != "reference":
             out.append(b)
             continue
-        # entries start with [n], n., or a hanging indent
-        cur = None
         lines = b["lines"]
+        if not lines:
+            out.append(b)
+            continue
+        explicit_hits = [bool(explicit_pat.match(l["text"].strip())) for l in lines]
+        use_explicit_only = sum(explicit_hits) >= 2 or (len(lines) <= 6 and explicit_hits[0])
         xs = Counter(round(l["bbox"][0]) for l in lines)
         left = min(l["bbox"][0] for l in lines)
-        for l in lines:
-            t = l["text"].strip()
-            starts = bool(re.match(r"^\s*(\[\d+\]|\d{1,3}\.\s|\[[A-Z][A-Za-z+]*\d{2,4}[a-z]?\])", t)) or (
-                abs(l["bbox"][0] - left) < 1.5 and any(abs(k - left) > 6 and v >= 2 for k, v in xs.items()))
+        indented_cnt = sum(v for k, v in xs.items() if abs(k - left) > 6)
+        has_hanging_indent = (
+            not use_explicit_only
+            and len(lines) >= 4
+            and indented_cnt >= max(2, int(len(lines) * 0.35))
+        )
+        cur = None
+        for l, is_exp in zip(lines, explicit_hits):
+            starts = is_exp or (has_hanging_indent and abs(l["bbox"][0] - left) < 1.5)
             if cur is None or starts:
                 cur = {k: v for k, v in b.items() if k not in ("lines", "text", "bbox", "rich")}
                 cur["lines"] = [l]
@@ -1679,7 +1690,7 @@ def summary_text(doc, out_dir):
     tc = Counter(b["type"] for b in doc["blocks"])
     L.append("blocks: " + ", ".join(f"{k}={v}" for k, v in tc.most_common()))
     L.append(f"tables={len(doc['tables'])} figures={len(doc['figures'])} equations={len(doc['equations'])} "
-             f"(numbered {sum(1 for e in doc['equations'] if e['number'])}) footnotes={len(doc['footnotes'])} references={len(doc['references'])}")
+             f"(numbered {sum(1 for e in doc['equations'] if e['number'])}) footnotes={len(doc['footnotes'])} ref_blocks={len(doc['references'])}")
     L.append("outline:")
     for o in doc["outline"][:60]:
         L.append(f"  {'  ' * (o['level'] - 1)}{o['title'][:90]}  [{o['block']}]")
