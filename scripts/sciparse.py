@@ -145,11 +145,21 @@ def garble_ratio(text):
     bad += 5 * len(re.findall(r"\(cid:\d+\)", text))
     base_ratio = min(1.0, bad / max(1, n))
 
-    # Catch unembedded legacy CJK font substitution (e.g., Founder GBK -> "6 0 0 3 ) \"" or Latin-1 soup)
+    # Catch unembedded legacy CJK font substitution (e.g., Founder GBK -> fullwidth Latin/digits or shattered single letters)
     if n >= 40:
         tokens = text.split()
         cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", text))
         normal_words = len(re.findall(r"[A-Za-z]{3,}", text))
+        fw_alnum = sum(
+            1 for ch in text
+            if (0xFF10 <= ord(ch) <= 0xFF19) or (0xFF21 <= ord(ch) <= 0xFF3A) or (0xFF41 <= ord(ch) <= 0xFF5A)
+        )
+        fw_latin = sum(
+            1 for ch in text
+            if (0xFF21 <= ord(ch) <= 0xFF3A) or (0xFF41 <= ord(ch) <= 0xFF5A)
+        )
+        if (fw_alnum >= 40 and fw_alnum / n >= 0.10) or fw_latin >= 30:
+            base_ratio = max(base_ratio, round(min(0.24, 0.12 + (fw_alnum / n) * 0.25), 3))
         if mojibake_latin / n >= 0.12 and cjk_chars / n < 0.05 and normal_words < max(8, len(tokens) * 0.15):
             base_ratio = max(base_ratio, min(1.0, (bad + mojibake_latin) / n))
         if len(tokens) >= 25:
@@ -157,7 +167,68 @@ def garble_ratio(text):
             junk_ratio = single_junk / len(tokens)
             if junk_ratio >= 0.55 and cjk_chars / n < 0.10 and normal_words / len(tokens) < 0.20:
                 base_ratio = max(base_ratio, round(min(1.0, junk_ratio * 0.75), 3))
+            shattered_runs = len(re.findall(r"(?:(?<![A-Za-z])[a-z]\s+){4,}[a-z](?![A-Za-z])", text))
+            if shattered_runs >= 3 and normal_words < shattered_runs * 5:
+                base_ratio = max(base_ratio, 0.16)
     return min(1.0, base_ratio)
+
+
+def assess_page_text_anomaly(lines, raw_joined: str) -> tuple[float, str | None]:
+    """Detect unembedded Founder fullwidth-font anomalies and old-scan dirty OCR text layers (even without PyMuPDF)."""
+    if not lines or not raw_joined:
+        return 0.0, None
+    non_space = re.sub(r"\s+", "", raw_joined)
+    n = len(non_space)
+    if n < 35:
+        return 0.0, None
+
+    line_texts = [re.sub(r"\s+", " ", (l.get("text") or "")).strip() for l in lines if (l.get("text") or "").strip()]
+    joined_lines = "\n".join(line_texts)
+    cjk_cnt = len(re.findall(r"[\u4e00-\u9fff]", non_space))
+    digit_cnt = sum(1 for ch in non_space if "0" <= ch <= "9")
+    fw_alnum = sum(
+        1 for ch in non_space
+        if (0xFF10 <= ord(ch) <= 0xFF19) or (0xFF21 <= ord(ch) <= 0xFF3A) or (0xFF41 <= ord(ch) <= 0xFF5A)
+    )
+    fw_latin = sum(
+        1 for ch in non_space
+        if (0xFF21 <= ord(ch) <= 0xFF3A) or (0xFF41 <= ord(ch) <= 0xFF5A)
+    )
+
+    # 1. Historical old-scan dirty OCR layer: fragmented 1-2 char garbage lines or vertical-form brackets + OCR repeat chars
+    vert_forms = len(re.findall(r"[︵︶︷︸︹︺︻︼︱︳︴]", non_space))
+    if len(line_texts) >= 20 and cjk_cnt >= 45:
+        short_1_2 = sum(1 for lt in line_texts if len(re.sub(r"\s+", "", lt)) <= 2)
+        short_ratio = short_1_2 / len(line_texts)
+        if short_ratio >= 0.50 and (digit_cnt / n) < 0.08:
+            return 0.22, f"老扫描脏文字层（单字碎行率 {short_ratio:.0%}，易错字漏数，请核对原页图像）"
+    if vert_forms >= 3 and cjk_cnt >= 40:
+        return 0.19, "老扫描脏文字层（含竖排残片与错识字符，请核对原页图像）"
+
+    # 2. Old-scan dirty OCR layer where Arabic numbers/years were dropped (e.g., stripped control chars -> "一 年", "余座", " 公里")
+    if cjk_cnt >= 220 and digit_cnt <= 2:
+        hollow_hits = len(
+            re.findall(
+                r"(?:(?<![\d一二三四五六七八九十百千万零〇两半数几多])(?:余座|余件|余米|余处)|"
+                r"(?<![\d一二三四五六七八九十百千万零〇两半数几多])\s+(?:公里|公尺|厘米|毫米)|"
+                r"年第\s*期|第\s*[期卷]|(?<![一二三四五六七八九十〇零])一\s*年)",
+                joined_lines,
+            )
+        )
+        measure_cues = len(re.findall(r"(?:年|公里|公尺|厘米|余座|余件|发掘|墓葬|器物)", joined_lines))
+        if hollow_hits >= 2 or (hollow_hits >= 1 and measure_cues >= 6):
+            return 0.18, "老扫描脏文字层（年份与数量数字缺失，请以原页图像为准）"
+
+    # 3. Unembedded legacy Founder/CJK font causing fullwidth English/number mapping & shattered line breaks
+    if (fw_alnum >= 45 and fw_alnum / n >= 0.10) or fw_latin >= 30:
+        return 0.15, "未嵌入字体编码异常（英文与数字呈全角碎裂断行，引文与外文请核对原页）"
+
+    normal_words = len(re.findall(r"[A-Za-z]{3,}", joined_lines))
+    shattered_runs = len(re.findall(r"(?:(?<![A-Za-z])[a-z]\s+){4,}[a-z](?![A-Za-z])", joined_lines))
+    if shattered_runs >= 3 and normal_words < shattered_runs * 5:
+        return 0.16, "字体映射异常（英文单词逐字碎裂，请核对原页图像）"
+
+    return 0.0, None
 
 
 # --------------------------------------------------------------------------------------
@@ -1277,8 +1348,13 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
         txt = "".join(l["text"] for l in p["lines"])
         nchar = len(re.sub(r"\s", "", txt))
         g = garble_ratio(txt)
+        anom_g, anom_reason = assess_page_text_anomaly(p["lines"], txt)
+        if anom_g > g:
+            g = anom_g
         img_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in p["images"]) / max(1.0, p["width"] * p["height"])
         q = {"chars": nchar, "garbled_ratio": round(g, 3), "image_cover": round(min(1.0, img_area), 2)}
+        if anom_reason:
+            q["text_anomaly"] = anom_reason
         reason = None
         if ocr == "force":
             reason = "forced"
@@ -1418,13 +1494,15 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
         above = [b for b in all_blocks if b["page"] == c["page"] and b is not c and b["bbox"][3] <= cb[1] + 1
                  and overlap_1d(b["bbox"][0], b["bbox"][2], x0 - 200, x1 + 200) > 0]
         region = None
-        for cand, direction in ((above, "above"), (below, "below")):
+        # Table captions (表 1 / Table 1) sit ABOVE the table body in standard journals; check 'below' first so preceding prose isn't mistaken for table rows
+        for cand, direction in ((below, "below"), (above, "above")):
             cand = sorted(cand, key=lambda b: (b["bbox"][1] if direction == "below" else -b["bbox"][3]))
             picked = []
             last_edge = cb[3] if direction == "below" else cb[1]
+            max_gap = 38 if direction == "below" else 26
             for b in cand:
                 gap = (b["bbox"][1] - last_edge) if direction == "below" else (last_edge - b["bbox"][3])
-                if gap > 30:
+                if gap > max_gap:
                     break
                 if b["type"] in ("heading", "caption", "title") or (b["type"] == "paragraph" and len(b["text"]) > 250 and not b.get("in_table")):
                     break

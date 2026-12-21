@@ -961,17 +961,34 @@ def _detect_page_equation_bands_poppler(pdf_path, pno, password=None, margin=14.
         })
         m = _EQ_NUM_ONLY_RE.match(txt)
         if m and _is_valid_eq_tag(m.group(1)):
-            in_right = (bx1 >= W * 0.66) or (W * 0.40 <= bx1 <= W * 0.53)
+            in_right = (bx1 >= W * 0.62) or (W * 0.37 <= bx1 <= W * 0.56)
             if in_right:
                 anchors.append((m.group(1), by0, by1, bx0, bx1))
                 continue
         if len(wtexts) >= 2:
-            lt, lx0, ly0, lx1, ly1 = wtexts[-1]
-            m2 = _EQ_NUM_ONLY_RE.match(lt)
-            if m2 and _is_valid_eq_tag(m2.group(1)):
-                prev_x1 = wtexts[-2][3]
-                if lx1 >= W * 0.68 and (lx0 - prev_x1) >= 16.0:
+            prose_ref_re = re.compile(
+                r"(?:eqs?\.?|equations?|formulas?|process|objective|parameterization|definition|bound|term|section|figs?\.?|figures?|tables?|式)$",
+                re.I,
+            )
+            for tail_k in (1, 2, 3):
+                if len(wtexts) <= tail_k:
+                    break
+                tail_ws = wtexts[-tail_k:]
+                cand_tag = "".join(w[0] for w in tail_ws).strip()
+                m2 = _EQ_NUM_ONLY_RE.match(cand_tag)
+                if not (m2 and _is_valid_eq_tag(m2.group(1))):
+                    continue
+                prev_word, _, _, prev_x1, _ = wtexts[-tail_k - 1]
+                if prose_ref_re.search(prev_word.strip("(:;,.")):
+                    break
+                lx0 = tail_ws[0][1]
+                ly0 = min(w[2] for w in tail_ws)
+                lx1 = tail_ws[-1][3]
+                ly1 = max(w[4] for w in tail_ws)
+                in_right = (lx1 >= W * 0.62) or (W * 0.37 <= lx1 <= W * 0.56)
+                if in_right and (lx0 - prev_x1) >= 4.0:
                     anchors.append((m2.group(1), ly0, ly1, lx0, lx1))
+                    break
 
     bands = _detect_equation_bands_from_lines(W, H, lines, anchors, draw_boxes=None, margin=margin)
     return W, H, bands
@@ -1075,6 +1092,165 @@ def _extract_equation_strips_poppler_pil(pdf_path, chosen, out_dir, dpi, max_per
     return res
 
 
+def _parse_ppm_p6(raw: bytes) -> tuple[int, int, bytes]:
+    """Parse binary PPM (P6) bytes produced by pdftoppm into (width, height, rgb_bytes)."""
+    if not raw.startswith(b"P6"):
+        raise VisualError("ppm_parse_failed", "pdftoppm did not produce a binary P6 PPM stream")
+    i = 2
+    n = len(raw)
+    tokens = []
+    while len(tokens) < 3 and i < n:
+        while i < n and raw[i] in b" \t\r\n":
+            i += 1
+        if i < n and raw[i:i + 1] == b"#":
+            while i < n and raw[i:i + 1] != b"\n":
+                i += 1
+            continue
+        j = i
+        while j < n and raw[j] not in b" \t\r\n#":
+            j += 1
+        if j > i:
+            tokens.append(int(raw[i:j]))
+        i = j
+    if len(tokens) < 3 or i >= n:
+        raise VisualError("ppm_parse_failed", "incomplete PPM header")
+    # Skip exact single whitespace byte after maxval
+    if raw[i] in b" \t\r\n":
+        i += 1
+    w, h, _maxv = tokens
+    expected = w * h * 3
+    rgb = raw[i:i + expected]
+    if len(rgb) < expected:
+        rgb = rgb + b"\xff" * (expected - len(rgb))
+    return w, h, rgb
+
+
+def _write_rgb_png_stdlib(dst: Path, w: int, h: int, rgb: bytes | bytearray):
+    """Encode 8-bit RGB buffer into a valid PNG using only Python stdlib (struct + zlib)."""
+    import zlib
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    row_bytes = w * 3
+    mv = memoryview(rgb)
+    raw_rows = b"".join(b"\x00" + bytes(mv[y * row_bytes:(y + 1) * row_bytes]) for y in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw_rows, level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(png_bytes)
+
+
+def _extract_equation_strips_poppler_stdlib(pdf_path, chosen, out_dir, dpi, max_per_strip, max_strip_pt_height, margin, password):
+    """Zero-dependency Poppler equation band cropper & vertical strip stitcher (works without PyMuPDF and without Pillow)."""
+    ppm_exe = find_tool("pdftoppm")
+    if not ppm_exe:
+        raise VisualError("missing_renderer", "pdftoppm is not on PATH")
+    scale = dpi / 72.0
+    all_bands = []
+    for pno in chosen:
+        W, H, bands = _detect_page_equation_bands_poppler(pdf_path, pno, password=password, margin=margin)
+        if not W or not bands:
+            W, H = page_geometry(pdf_path, pno, password)
+            bands = [{"eqs": [], "bbox": [W * 0.08, H * 0.065, W * 0.94, H * 0.925], "fallback_body": True}]
+        for b in bands:
+            x0, y0, x1, y1 = b["bbox"]
+            if (x1 - x0) < 10 or (y1 - y0) < 10:
+                continue
+            all_bands.append({
+                "page": pno, "eqs": b["eqs"], "bbox": [x0, y0, x1, y1],
+                "W": W, "H": H, "w_pt": x1 - x0, "h_pt": y1 - y0,
+            })
+
+    gap_h_pt = 10.0
+    pad_x_pt = 8.0
+    pad_y_pt = 8.0
+    groups, cur, cur_h = [], [], pad_y_pt * 2
+    for band in all_bands:
+        bh = band["h_pt"] + gap_h_pt
+        if cur and (len(cur) >= max_per_strip or cur_h + bh > float(max_strip_pt_height)):
+            groups.append(cur)
+            cur, cur_h = [], pad_y_pt * 2
+        cur.append(band)
+        cur_h += bh
+    if cur:
+        groups.append(cur)
+
+    gap_h_px = max(6, int(round(gap_h_pt * scale)))
+    pad_x_px = max(6, int(round(pad_x_pt * scale)))
+    pad_y_px = max(6, int(round(pad_y_pt * scale)))
+    strips = []
+
+    with tempfile.TemporaryDirectory(prefix="eqcrop_std_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        for idx, grp in enumerate(groups, 1):
+            crops = []
+            strip_pages, strip_eqs = [], []
+            for bi, b in enumerate(grp):
+                pno = b["page"]
+                if pno not in strip_pages:
+                    strip_pages.append(pno)
+                for e in b["eqs"]:
+                    if e not in strip_eqs:
+                        strip_eqs.append(e)
+                bx0, by0, bx1, by1 = b["bbox"]
+                px0 = max(0, int(math.floor(bx0 * scale)))
+                py0 = max(0, int(math.floor(by0 * scale)))
+                pw = max(16, int(math.ceil(bx1 * scale)) - px0)
+                ph = max(16, int(math.ceil(by1 * scale)) - py0)
+                prefix = tmp_path / f"b-{idx}-{bi}"
+                args = [
+                    ppm_exe, "-r", str(dpi), "-singlefile", "-cropbox",
+                    "-f", str(pno), "-l", str(pno),
+                    "-x", str(px0), "-y", str(py0), "-W", str(pw), "-H", str(ph),
+                ]
+                if password:
+                    args += ["-upw", password]
+                args += [str(pdf_path), str(prefix)]
+                rc, _, err = _run(args, timeout=180)
+                ppm_file = prefix.with_suffix(".ppm")
+                if rc != 0 or not ppm_file.is_file():
+                    raise VisualError("render_failed", f"pdftoppm band crop failed ({rc}): {err[:200]}")
+                cw, ch, crgb = _parse_ppm_p6(ppm_file.read_bytes())
+                crops.append((cw, ch, crgb))
+
+            strip_w = max(c[0] for c in crops) + pad_x_px * 2
+            strip_h = pad_y_px * 2 + sum(c[1] for c in crops) + gap_h_px * max(0, len(crops) - 1)
+            canvas = bytearray(b"\xff" * (strip_w * strip_h * 3))
+            y_cur = pad_y_px
+            for ci, (cw, ch, crgb) in enumerate(crops):
+                src_mv = memoryview(crgb)
+                for ry in range(ch):
+                    dst_off = ((y_cur + ry) * strip_w + pad_x_px) * 3
+                    src_off = ry * cw * 3
+                    canvas[dst_off:dst_off + cw * 3] = src_mv[src_off:src_off + cw * 3]
+                y_cur += ch
+                if ci + 1 < len(crops):
+                    sep_y = y_cur + gap_h_px // 2
+                    for sx in range(pad_x_px, strip_w - pad_x_px):
+                        off = (sep_y * strip_w + sx) * 3
+                        canvas[off:off + 3] = b"\xd0\xd7\xe2"
+                    y_cur += gap_h_px
+
+            dst = out_dir / f"eq-strip-{idx:02d}.png"
+            _write_rgb_png_stdlib(dst, strip_w, strip_h, canvas)
+            info = validate_image(dst)
+            strips.append({
+                "strip": idx, "pages": strip_pages, "equations": strip_eqs,
+                "band_count": len(grp), "path": dst.as_posix(), "file": dst.name, **info,
+            })
+
+    res = {
+        "status": "ok", "command": "eq-crop", "backend": "poppler_stdlib_strip",
+        "pdf": str(pdf_path.resolve()), "dpi": dpi, "pages": chosen,
+        "total_bands": len(all_bands), "strip_count": len(strips), "strips": strips,
+    }
+    write_json(out_dir / "eq_strips.json", res)
+    return res
+
+
 def extract_equation_strips(pdf_path, pages_spec, out_dir, dpi=260, max_per_strip=5,
                             max_strip_pt_height=640.0, margin=10.0, password=None):
     """Tightly crop numbered equations across target pages and vector-stitch into crisp PNG strips."""
@@ -1093,8 +1269,12 @@ def extract_equation_strips(pdf_path, pages_spec, out_dir, dpi=260, max_per_stri
 
     fitz = fitz_module()
     if fitz is None:
-        if find_tool("pdftotext") and find_tool("pdftoppm") and module_available("PIL"):
-            return _extract_equation_strips_poppler_pil(
+        if find_tool("pdftotext") and find_tool("pdftoppm"):
+            if module_available("PIL"):
+                return _extract_equation_strips_poppler_pil(
+                    pdf_path, chosen, out_dir, dpi, max_per_strip, max_strip_pt_height, margin, password
+                )
+            return _extract_equation_strips_poppler_stdlib(
                 pdf_path, chosen, out_dir, dpi, max_per_strip, max_strip_pt_height, margin, password
             )
         # Last-resort full-page fallback when both PyMuPDF and Pillow/Poppler are absent
@@ -1298,6 +1478,8 @@ def page_trigger_reasons(page_info, doc_warnings_by_page, blocks):
         reasons.append("source=ocr (recognized text, not the native text layer)")
     if page_info.get("ocr_reason"):
         reasons.append(f"ocr_reason={page_info['ocr_reason']}")
+    if page_info.get("text_anomaly"):
+        reasons.append(f"text_anomaly={page_info['text_anomaly']}")
     conf = page_info.get("ocr_mean_conf")
     if isinstance(conf, (int, float)) and conf < 70:
         reasons.append(f"ocr_mean_conf={conf} < 70")
@@ -1778,11 +1960,30 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
             crop_box = None
             tag = f"table-{re.sub(r'[^A-Za-z0-9_.-]+', '_', tid)}-p{pno}"
         else:
+            top_y = float(tbbox[1])
+            bot_y = float(tbbox[3])
+            cb_id = tbl.get("caption_block")
+            cb_blk = by_id.get(cb_id) if cb_id else None
+            if cb_blk and cb_blk.get("page") == pno and isinstance(cb_blk.get("bbox"), (list, tuple)):
+                top_y = min(top_y, float(cb_blk["bbox"][1]))
+            # Absorb adjacent bottom table rows or table footnotes ("注：", "Note:", "*P<") so bottom row is never clipped
+            fig_cap_pat = re.compile(r"^\s*(?:图|Fig(?:ure)?\.?)\s*\d", re.I)
+            note_pat = re.compile(r"^\s*(?:注\s*[:：]|Notes?\s*[:：]|[*†‡§]|数据来源)", re.I)
+            for pb in (blocks_by_page.get(pno) or []):
+                pbb = pb.get("bbox")
+                if not (isinstance(pbb, (list, tuple)) and len(pbb) == 4):
+                    continue
+                ptxt = (pb.get("text") or "").strip()
+                if float(pbb[1]) >= bot_y - 4.0 and float(pbb[1]) <= bot_y + 52.0:
+                    if fig_cap_pat.match(ptxt) or pb.get("type") == "heading":
+                        break
+                    if pb.get("type") == "table_text" or note_pat.match(ptxt) or len(ptxt) <= 140:
+                        bot_y = max(bot_y, float(pbb[3]))
             crop_box = [
-                round(W * 0.025, 1),
-                round(max(H * 0.02, float(tbbox[1]) - 68.0), 1),
-                round(W * 0.975, 1),
-                round(min(H * 0.98, float(tbbox[3]) + 82.0), 1),
+                round(W * 0.02, 1),
+                round(max(H * 0.02, top_y - 72.0), 1),
+                round(W * 0.98, 1),
+                round(min(H * 0.985, bot_y + 108.0), 1),
             ]
             tag = f"table-{re.sub(r'[^A-Za-z0-9_.-]+', '_', tid)}-p{pno}"
             target = fb_dir / f"{tag}.png"

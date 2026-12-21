@@ -8,6 +8,7 @@ Usage:
   python query.py DOC_DIR --section "3.2"
   python query.py DOC_DIR --table T2
   python query.py DOC_DIR --outline | --figures | --tables | --equations | --refs
+  python query.py DOC_DIR --ref 61  (or --ref 12,23,61 for fast bibliography lookup)
   python query.py DOC_DIR --regex "\\d+(\\.\\d+)?%"
   python query.py DOC_DIR --verify-quote "exact snippet" [--page 5] [--block p5.b12]
 """
@@ -157,6 +158,7 @@ def main():
     ap.add_argument("--page", type=int)
     ap.add_argument("--section")
     ap.add_argument("--table")
+    ap.add_argument("--ref", help="lookup specific reference number(s), e.g. 61 or 12,23,61")
     ap.add_argument("--regex")
     ap.add_argument("--verify-quote")
     ap.add_argument("--width", type=int, default=600)
@@ -225,7 +227,36 @@ def main():
         return
     if a.refs:
         for r in d.get("references", []):
-            print(f"[{r['block']}] {r['text'][:300]}")
+            print(f"[{r['block']}] (p{r.get('page', '?')}) {r['text'][:300]}")
+        return
+    if a.ref:
+        wanted = [x.strip().strip("[]()") for x in re.split(r"[,，\s]+", str(a.ref)) if x.strip().strip("[]()")]
+        refs = d.get("references", [])
+        found_any = False
+        for target in wanted:
+            matched = []
+            num_pat = re.compile(rf"^\s*(?:\[{re.escape(target)}\]|{re.escape(target)}[.)]\s+)", re.I)
+            for r in refs:
+                rtxt = (r.get("text") or "").strip()
+                if num_pat.match(rtxt) or (target.isdigit() and r.get("n") == int(target) and re.match(r"^\s*\[?\d+", rtxt)):
+                    matched.append((r.get("page"), r.get("block"), rtxt))
+            if not matched:
+                # Fallback scan across all reference blocks in case an entry remained merged
+                any_pat = re.compile(rf"(?:^|\s)(?:\[{re.escape(target)}\]|{re.escape(target)}\.\s)\s*(.+?)(?=(?:\s\[\d+\]|\s\d{{1,3}}\.\s+[A-Z\u4e00-\u9fff]|$))", re.S)
+                for b in blocks:
+                    if b.get("type") == "reference":
+                        m = any_pat.search(b.get("text") or "")
+                        if m:
+                            matched.append((b.get("page"), b.get("id"), f"[{target}] {m.group(1).strip()}"))
+                            break
+            if matched:
+                found_any = True
+                for pg, blk, rtxt in matched[:2]:
+                    print(f"REF [{target}] | 第 {pg} 页 [{blk}]: {rtxt[:420]}")
+            else:
+                print(f"REF [{target}]: NOT_FOUND in parsed reference list (try query.py --page <last_pages>)")
+        if found_any:
+            return
         return
     types = set(a.type.split(",")) if a.type else None
     pool = [b for b in blocks if not types or b["type"] in types]
