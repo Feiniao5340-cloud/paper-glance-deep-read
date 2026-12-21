@@ -37,6 +37,7 @@ this file executes, evaluates or obeys instructions found inside a parsed docume
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import importlib.util
 import json
@@ -55,7 +56,7 @@ from pathlib import Path
 # Avoid __pycache__ inside an installed (possibly read-only) skill directory.
 sys.dont_write_bytecode = True
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 MAX_PIXELS = 60_000_000          # matches sciparse/pdf_engine raster guard
 DEFAULT_RENDER_DPI = 200
 DEFAULT_CROP_DPI = 220
@@ -151,8 +152,27 @@ _EXTRA_POSIX_TOOL_DIRS = (
 )
 
 
+def _extra_windows_tool_dirs():
+    dirs = [
+        r"C:\Program Files\Tesseract-OCR",
+        r"C:\Program Files (x86)\Tesseract-OCR",
+        os.path.expanduser(r"~\scoop\shims"),
+        r"C:\ProgramData\chocolatey\bin",
+        os.path.join(sys.prefix, "Library", "bin"),
+        os.path.join(sys.prefix, "Scripts"),
+    ]
+    for pat in (
+        r"C:\Program Files\poppler*\Library\bin",
+        r"C:\Program Files\poppler*\bin",
+        r"C:\poppler*\Library\bin",
+        r"C:\tools\poppler*\Library\bin",
+    ):
+        dirs.extend(sorted(glob.glob(pat), reverse=True))
+    return dirs
+
+
 def find_tool(name):
-    """Locate an external CLI binary, probing macOS Homebrew/MacPorts dirs when GUI apps strip PATH."""
+    """Locate an external CLI binary across PATH plus macOS Homebrew/MacPorts & common Windows install dirs."""
     found = shutil.which(name)
     if found:
         return found
@@ -161,6 +181,13 @@ def find_tool(name):
             cand = os.path.join(d, name)
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
                 return cand
+    else:
+        names = [name] if name.lower().endswith(".exe") else [name + ".exe", name]
+        for d in _extra_windows_tool_dirs():
+            for nm in names:
+                cand = os.path.join(d, nm)
+                if os.path.isfile(cand):
+                    return cand
     return None
 
 
@@ -263,17 +290,19 @@ def build_doctor_report():
     if lang_error:
         warnings.append({"code": "ocr_language_probe_failed", "message": lang_error})
 
+    has_pdfplumber = module_available("pdfplumber")
+    has_pypdf = module_available("pypdf") or module_available("PyPDF2")
     ocr_langs = [l for l in langs if l in ("eng", "chi_sim", "chi_tra", "osd") or l.startswith("chi")]
     has_chinese = any(l.startswith("chi") for l in langs)
     render_available = fitz is not None or bool(tools.get("pdftoppm"))
-    text_available = fitz is not None or bool(tools.get("pdftotext"))
+    text_available = fitz is not None or bool(tools.get("pdftotext")) or has_pdfplumber or has_pypdf
     ocr_available = bool(tools.get("tesseract")) and render_available
 
     if not render_available:
         warnings.append({"code": "no_renderer", "message": "neither PyMuPDF nor pdftoppm is available; "
                                                           "render/crop and visual fallback cannot produce images"})
     if not text_available:
-        warnings.append({"code": "no_text_backend", "message": "neither PyMuPDF nor pdftotext is available"})
+        warnings.append({"code": "no_text_backend", "message": "neither PyMuPDF, pdfplumber, pdftotext nor pypdf is available"})
     if tools.get("tesseract") and not has_chinese:
         warnings.append({"code": "no_chinese_ocr_pack",
                          "message": "tesseract is installed but no chi_* language data was found; "
@@ -291,7 +320,8 @@ def build_doctor_report():
                    "supported_ge_3_8": sys.version_info >= (3, 8)},
         "backends": {
             "pymupdf": fitz_info,
-            "pdfplumber": {"available": module_available("pdfplumber")},
+            "pdfplumber": {"available": has_pdfplumber},
+            "pypdf": {"available": has_pypdf},
             "poppler": {"pdftotext": tools.get("pdftotext"), "pdftoppm": tools.get("pdftoppm"),
                         "pdfinfo": tools.get("pdfinfo"), "available": bool(tools.get("pdftotext"))},
         },
@@ -395,10 +425,25 @@ def _poppler_bbox_pages(pdf, password=None, page_no=None):
     return found
 
 
+def _read_bounded_pdf_sample(pdf, head_mb=8, tail_mb=2) -> bytes:
+    """Read bounded head+tail bytes from a PDF so multi-hundred-MB scans never cause OOM."""
+    p = Path(pdf)
+    sz = p.stat().st_size
+    h_lim = head_mb * 1024 * 1024
+    t_lim = tail_mb * 1024 * 1024
+    with p.open("rb") as fh:
+        if sz <= h_lim + t_lim:
+            return fh.read()
+        head = fh.read(h_lim)
+        fh.seek(max(0, sz - t_lim))
+        tail = fh.read(t_lim)
+    return head + b"\n" + tail
+
+
 def _raw_pdf_page_count(pdf):
-    """Last-resort heuristic page count from raw PDF bytes when no inspection tool exists."""
+    """Last-resort bounded heuristic page count from raw PDF bytes when no inspection tool exists."""
     try:
-        raw = Path(pdf).read_bytes()
+        raw = _read_bounded_pdf_sample(pdf)
     except Exception:
         return None
     counts = [int(m.group(1)) for m in re.finditer(rb"/Type\s*/Pages\b[^>]{0,200}/Count\s+(\d+)", raw)]
@@ -409,7 +454,7 @@ def _raw_pdf_page_count(pdf):
 
 
 def document_page_count(pdf, password=None):
-    """Page count via PyMuPDF, else pdfinfo, else pdfplumber, else pdftotext, else raw PDF scan."""
+    """Page count via PyMuPDF, else pdfinfo, else pdfplumber, else pypdf, else pdftotext, else bounded raw scan."""
     try:
         fitz, doc = _fitz_open(pdf, password)
         try:
@@ -431,13 +476,28 @@ def document_page_count(pdf, password=None):
         import pdfplumber
         with pdfplumber.open(str(pdf), password=password or "") as pp:
             return len(pp.pages)
+    if module_available("pypdf") or module_available("PyPDF2"):
+        try:
+            try:
+                import pypdf as _pypdf
+            except Exception:
+                import PyPDF2 as _pypdf  # type: ignore
+            rd = _pypdf.PdfReader(str(pdf))
+            if getattr(rd, "is_encrypted", False):
+                if not rd.decrypt(password or ""):
+                    raise VisualError("encrypted_pdf", "PDF requires a password; pass --password or decrypt a permitted copy")
+            return len(rd.pages)
+        except VisualError:
+            raise
+        except Exception:
+            pass
     geom = _poppler_bbox_pages(pdf, password=password)
     if geom:
         return len(geom)
     raw_n = _raw_pdf_page_count(pdf)
     if raw_n:
         return raw_n
-    raise VisualError("missing_backend", "cannot determine the page count without PyMuPDF, pdfinfo, pdfplumber or pdftotext")
+    raise VisualError("missing_backend", "cannot determine the page count without PyMuPDF, pdfinfo, pdfplumber, pypdf or pdftotext")
 
 
 def page_geometry(pdf, page_no, password=None, doc_pages=None):
@@ -483,9 +543,9 @@ def page_geometry(pdf, page_no, password=None, doc_pages=None):
             info = _render_poppler(pdf, page_no, probe_png, 72, None, password)
             if info.get("width_pixels") and info.get("height_pixels"):
                 return float(info["width_pixels"]), float(info["height_pixels"])
-    # Raw PDF /MediaBox fallback (pure Python, works with zero external tools)
+    # Raw PDF /MediaBox fallback (pure Python bounded read, works with zero external tools)
     try:
-        raw = Path(pdf).read_bytes()
+        raw = _read_bounded_pdf_sample(pdf, head_mb=2, tail_mb=1)
         m = re.search(rb"/MediaBox\s*\[\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*\]", raw)
         if m:
             x0, y0, x1, y1 = (float(m.group(i)) for i in range(1, 5))
@@ -527,11 +587,11 @@ def _render_poppler(pdf, page_no, out_png, dpi, bbox, password):
             args += ["-upw", password]
         if bbox:
             scale = dpi / 72.0
-            x = int(math.floor(bbox[0] * scale))
-            y = int(math.floor(bbox[1] * scale))
-            right = int(math.ceil(bbox[2] * scale))
-            bottom = int(math.ceil(bbox[3] * scale))
-            args += ["-x", str(x), "-y", str(y), "-W", str(max(1, right - x)), "-H", str(max(1, bottom - y))]
+            x = max(0, int(math.floor(bbox[0] * scale)))
+            y = max(0, int(math.floor(bbox[1] * scale)))
+            right = max(x + 1, int(math.ceil(bbox[2] * scale)))
+            bottom = max(y + 1, int(math.ceil(bbox[3] * scale)))
+            args += ["-x", str(x), "-y", str(y), "-W", str(right - x), "-H", str(bottom - y)]
         args += [str(pdf), str(prefix)]
         rc, _, err = _run(args, timeout=240)
         produced = prefix.with_suffix(".png")
@@ -651,7 +711,21 @@ def split_image_grid(image_path, out_dir, grid="2x2", overlap=0.06):
                 "source": str(src.resolve()), "source_pixels": [w, h],
                 "grid": f"{cols}x{rows}", "overlap": ov, "tiles": tiles}
 
-    raise VisualError("missing_backend", "split requires Pillow or PyMuPDF")
+    # Pure-stdlib PNG fallback (works with zero Pillow and zero PyMuPDF)
+    try:
+        w, h, rgb = _read_png_rgb_stdlib(src)
+        for r, c, x0, y0, x1, y1 in _tile_boxes(w, h):
+            dst = out_dir / f"{stem}_r{r}c{c}.png"
+            cw, ch, crop_rgb = _crop_rgb_buffer(rgb, w, h, x0, y0, x1, y1)
+            _write_rgb_png_stdlib(dst, cw, ch, crop_rgb)
+            info = validate_image(dst)
+            tiles.append({"row": r, "col": c, "pixel_box": [x0, y0, x1, y1],
+                          "path": dst.as_posix(), "file": dst.name, **info})
+        return {"status": "ok", "command": "split", "backend": "stdlib_png",
+                "source": str(src.resolve()), "source_pixels": [w, h],
+                "grid": f"{cols}x{rows}", "overlap": ov, "tiles": tiles}
+    except Exception as exc:
+        raise VisualError("missing_backend", f"split requires Pillow/PyMuPDF or a standard 8-bit PNG ({exc})") from exc
 
 
 def zoom_image_region(image_path, box_norm, out_png):
@@ -691,7 +765,18 @@ def zoom_image_region(image_path, box_norm, out_png):
         return {"status": "ok", "command": "zoom", "backend": "pymupdf",
                 "source": str(src.resolve()), "output": dst.as_posix(), **info}
 
-    raise VisualError("missing_backend", "zoom requires Pillow or PyMuPDF")
+    # Pure-stdlib PNG fallback (works with zero Pillow and zero PyMuPDF)
+    try:
+        w, h, rgb = _read_png_rgb_stdlib(src)
+        px = (max(0, int(math.floor(box[0] * w))), max(0, int(math.floor(box[1] * h))),
+              min(w, int(math.ceil(box[2] * w))), min(h, int(math.ceil(box[3] * h))))
+        cw, ch, crop_rgb = _crop_rgb_buffer(rgb, w, h, px[0], px[1], px[2], px[3])
+        _write_rgb_png_stdlib(dst, cw, ch, crop_rgb)
+        info = validate_image(dst)
+        return {"status": "ok", "command": "zoom", "backend": "stdlib_png",
+                "source": str(src.resolve()), "pixel_box": list(px), "output": dst.as_posix(), **info}
+    except Exception as exc:
+        raise VisualError("missing_backend", f"zoom requires Pillow/PyMuPDF or a standard 8-bit PNG ({exc})") from exc
 
 
 # --------------------------------------------------------------------------------------
@@ -1143,6 +1228,146 @@ def _write_rgb_png_stdlib(dst: Path, w: int, h: int, rgb: bytes | bytearray):
     dst.write_bytes(png_bytes)
 
 
+def _read_png_rgb_stdlib(src: Path) -> tuple[int, int, bytearray]:
+    """Decode standard non-interlaced 8-bit Gray/RGB/RGBA PNG into (w, h, rgb_bytearray) using stdlib only."""
+    import zlib
+    data = Path(src).read_bytes()
+    if not data.startswith(PNG_MAGIC):
+        raise VisualError("invalid_png", f"not a PNG file: {src.name}")
+    pos = 8
+    w = h = bit_depth = color_type = interlace = 0
+    idat_parts = []
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, _comp, _flt, interlace = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 6):
+        raise VisualError("unsupported_png", f"unsupported PNG mode (depth={bit_depth}, color={color_type}, interlace={interlace})")
+    bpp = {0: 1, 2: 3, 6: 4}[color_type]
+    stride = w * bpp
+    raw = zlib.decompress(b"".join(idat_parts))
+    prev = bytearray(stride)
+    rgb = bytearray(w * h * 3)
+    in_off = 0
+    for y in range(h):
+        ftype = raw[in_off]
+        in_off += 1
+        cur = bytearray(raw[in_off:in_off + stride])
+        in_off += stride
+        if ftype == 1:  # Sub
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:  # Up
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif ftype == 3:  # Average
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:  # Paeth
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur[i] = (cur[i] + pr) & 0xFF
+        elif ftype != 0:
+            raise VisualError("unsupported_png", f"unknown PNG filter type {ftype}")
+        prev = cur
+        dst_row = y * w * 3
+        if color_type == 2:
+            rgb[dst_row:dst_row + stride] = cur
+        elif color_type == 0:
+            for x in range(w):
+                v = cur[x]
+                o = dst_row + x * 3
+                rgb[o] = rgb[o + 1] = rgb[o + 2] = v
+        else:  # RGBA -> RGB over white
+            for x in range(w):
+                si = x * 4
+                a = cur[si + 3]
+                o = dst_row + x * 3
+                if a == 255:
+                    rgb[o:o + 3] = cur[si:si + 3]
+                else:
+                    inv = 255 - a
+                    rgb[o] = (cur[si] * a + 255 * inv) // 255
+                    rgb[o + 1] = (cur[si + 1] * a + 255 * inv) // 255
+                    rgb[o + 2] = (cur[si + 2] * a + 255 * inv) // 255
+    return w, h, rgb
+
+
+def _crop_rgb_buffer(rgb: bytes | bytearray, w: int, h: int, x0: int, y0: int, x1: int, y1: int) -> tuple[int, int, bytearray]:
+    x0, y0 = max(0, min(w - 1, x0)), max(0, min(h - 1, y0))
+    x1, y1 = max(x0 + 1, min(w, x1)), max(y0 + 1, min(h, y1))
+    cw, ch = x1 - x0, y1 - y0
+    out = bytearray(cw * ch * 3)
+    mv = memoryview(rgb)
+    row_b = cw * 3
+    for ry in range(ch):
+        so = ((y0 + ry) * w + x0) * 3
+        do = ry * row_b
+        out[do:do + row_b] = mv[so:so + row_b]
+    return cw, ch, out
+
+
+# Minimal 3x5 bitmap glyphs so pure-stdlib eq-crop strips display readable "P2 | EQ (1),(2)" banners without Pillow
+_MINI_FONT_3X5 = {
+    "0": (0b111, 0b101, 0b101, 0b101, 0b111), "1": (0b010, 0b110, 0b010, 0b010, 0b111),
+    "2": (0b111, 0b001, 0b111, 0b100, 0b111), "3": (0b111, 0b001, 0b111, 0b001, 0b111),
+    "4": (0b101, 0b101, 0b111, 0b001, 0b001), "5": (0b111, 0b100, 0b111, 0b001, 0b111),
+    "6": (0b111, 0b100, 0b111, 0b101, 0b111), "7": (0b111, 0b001, 0b010, 0b010, 0b010),
+    "8": (0b111, 0b101, 0b111, 0b101, 0b111), "9": (0b111, 0b101, 0b111, 0b001, 0b111),
+    "A": (0b010, 0b101, 0b111, 0b101, 0b101), "B": (0b110, 0b101, 0b110, 0b101, 0b110),
+    "C": (0b111, 0b100, 0b100, 0b100, 0b111), "D": (0b110, 0b101, 0b101, 0b101, 0b110),
+    "E": (0b111, 0b100, 0b110, 0b100, 0b111), "F": (0b111, 0b100, 0b110, 0b100, 0b100),
+    "G": (0b111, 0b100, 0b101, 0b101, 0b111), "O": (0b111, 0b101, 0b101, 0b101, 0b111),
+    "P": (0b111, 0b101, 0b111, 0b100, 0b100), "Q": (0b111, 0b101, 0b101, 0b111, 0b001),
+    "Y": (0b101, 0b101, 0b010, 0b010, 0b010), "(": (0b010, 0b100, 0b100, 0b100, 0b010),
+    ")": (0b010, 0b001, 0b001, 0b001, 0b010), "-": (0b000, 0b000, 0b111, 0b000, 0b000),
+    ".": (0b000, 0b000, 0b000, 0b000, 0b010), ",": (0b000, 0b000, 0b000, 0b010, 0b100),
+    "|": (0b010, 0b010, 0b010, 0b010, 0b010), " ": (0b000, 0b000, 0b000, 0b000, 0b000),
+}
+
+
+def _draw_mini_banner_rgb(canvas: bytearray, strip_w: int, x0: int, y0: int, bw: int, bh: int, label: str):
+    """Draw a light-blue label bar with crisp scaled pixel text onto an RGB canvas."""
+    bg = b"\xed\xf5\xfc"
+    border = b"\xcc\xd9\xeb"
+    fg = b"\x19\x38\x73"
+    row_bg = bg * bw
+    row_bd = border * bw
+    for ry in range(bh):
+        off = ((y0 + ry) * strip_w + x0) * 3
+        canvas[off:off + bw * 3] = row_bd if (ry == 0 or ry == bh - 1) else row_bg
+    scale = max(2, min(4, (bh - 8) // 5))
+    cx = x0 + 10
+    cy = y0 + max(2, (bh - 5 * scale) // 2)
+    for ch in label.upper():
+        glyph = _MINI_FONT_3X5.get(ch, _MINI_FONT_3X5[" "])
+        if cx + 4 * scale >= x0 + bw - 6:
+            break
+        for gy, bits in enumerate(glyph):
+            for gx in range(3):
+                if (bits >> (2 - gx)) & 1:
+                    for dy in range(scale):
+                        py = cy + gy * scale + dy
+                        for dx in range(scale):
+                            px = cx + gx * scale + dx
+                            po = (py * strip_w + px) * 3
+                            canvas[po:po + 3] = fg
+        cx += 4 * scale
+
+
 def _extract_equation_strips_poppler_stdlib(pdf_path, chosen, out_dir, dpi, max_per_strip, max_strip_pt_height, margin, password):
     """Zero-dependency Poppler equation band cropper & vertical strip stitcher (works without PyMuPDF and without Pillow)."""
     ppm_exe = find_tool("pdftoppm")
@@ -1164,12 +1389,13 @@ def _extract_equation_strips_poppler_stdlib(pdf_path, chosen, out_dir, dpi, max_
                 "W": W, "H": H, "w_pt": x1 - x0, "h_pt": y1 - y0,
             })
 
+    label_h_pt = 16.0
     gap_h_pt = 10.0
     pad_x_pt = 8.0
     pad_y_pt = 8.0
     groups, cur, cur_h = [], [], pad_y_pt * 2
     for band in all_bands:
-        bh = band["h_pt"] + gap_h_pt
+        bh = label_h_pt + band["h_pt"] + gap_h_pt
         if cur and (len(cur) >= max_per_strip or cur_h + bh > float(max_strip_pt_height)):
             groups.append(cur)
             cur, cur_h = [], pad_y_pt * 2
@@ -1178,6 +1404,7 @@ def _extract_equation_strips_poppler_stdlib(pdf_path, chosen, out_dir, dpi, max_
     if cur:
         groups.append(cur)
 
+    label_h_px = max(22, int(round(label_h_pt * scale)))
     gap_h_px = max(6, int(round(gap_h_pt * scale)))
     pad_x_px = max(6, int(round(pad_x_pt * scale)))
     pad_y_px = max(6, int(round(pad_y_pt * scale)))
@@ -1214,13 +1441,16 @@ def _extract_equation_strips_poppler_stdlib(pdf_path, chosen, out_dir, dpi, max_
                 if rc != 0 or not ppm_file.is_file():
                     raise VisualError("render_failed", f"pdftoppm band crop failed ({rc}): {err[:200]}")
                 cw, ch, crgb = _parse_ppm_p6(ppm_file.read_bytes())
-                crops.append((cw, ch, crgb))
+                crops.append((pno, b["eqs"], cw, ch, crgb))
 
-            strip_w = max(c[0] for c in crops) + pad_x_px * 2
-            strip_h = pad_y_px * 2 + sum(c[1] for c in crops) + gap_h_px * max(0, len(crops) - 1)
+            strip_w = max(c[2] for c in crops) + pad_x_px * 2
+            strip_h = pad_y_px * 2 + sum(label_h_px + 4 + c[3] for c in crops) + gap_h_px * max(0, len(crops) - 1)
             canvas = bytearray(b"\xff" * (strip_w * strip_h * 3))
             y_cur = pad_y_px
-            for ci, (cw, ch, crgb) in enumerate(crops):
+            for ci, (pno, eqs, cw, ch, crgb) in enumerate(crops):
+                eq_txt = ",".join(f"({e})" for e in eqs) if eqs else "BODY"
+                _draw_mini_banner_rgb(canvas, strip_w, pad_x_px, y_cur, strip_w - pad_x_px * 2, label_h_px, f"P{pno} | EQ {eq_txt}")
+                y_cur += label_h_px + 4
                 src_mv = memoryview(crgb)
                 for ry in range(ch):
                     dst_off = ((y_cur + ry) * strip_w + pad_x_px) * 3
@@ -1361,7 +1591,7 @@ def extract_equation_strips(pdf_path, pages_spec, out_dir, dpi=260, max_per_stri
                     out_page.draw_line((pad_x, y_cursor - 2.0), (strip_w - pad_x, y_cursor - 2.0),
                                        color=(0.86, 0.86, 0.88), width=0.5)
                 dst = out_dir / f"eq-strip-{idx:02d}.png"
-                pix = out_page.get_pixmap(dpi=dpi, alpha=False)
+                pix = out_page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), alpha=False)
                 pix.save(str(dst))
                 info = validate_image(dst)
                 strips.append({

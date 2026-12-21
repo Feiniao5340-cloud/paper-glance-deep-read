@@ -1,4 +1,4 @@
-# paper-glance-deep-read（v1.7）
+# paper-glance-deep-read（v1.7.1）
 
 一个用于**快速速览与深度解析中英文 PDF 论文、期刊文章、综述指南、学位论文及老旧扫描文献**的 Agent Skill。兼容玻尔科学空间（网页端及 macOS / Windows 桌面端）、DSH、Claude Code、Codex、Cursor 等支持 Agent Skills 标准的工具。
 
@@ -7,8 +7,8 @@
 - **体裁自适应极简速览与带问题筛选**：自动识别「原创实验/实证」「综述/指南」「纯理论/数学建模」三类体裁并切换五段式重心（综述直指汇总对比大表与覆盖边界，纯理论首屏亮明无自有实验）；支持带着特定课题问题做 30 秒相关性立判；优先给出主要指标绝对数值、对照基线与成立条件，文末提供随体裁动态切换的一行追问菜单。
 - **分学科精读与实验/计算复现配方卡（按需懒加载）**：自动匹配理工、医学、法学社科口径展开分节精读；对实验制备、数值仿真与算法训练类论文支持按需提取可直接施工的「复现配方卡」（工序齐全时静默不啰嗦，仅在指向补充材料或缺失刚性核心参数时作简短补查提示）。
 - **矢量图表看图读数与附页智能去噪**：自动过滤知网分享二维码、期刊文本型与图片型投稿自查表等非正文干扰（不误弹扫描警报）；双栏多图页与复合多面板图优先整页防截断看图读数，附清晰物理页码与图号。
-- **复杂表格还原、公式拼条与跨页符号字典**：中文三线表自动放宽表底与表注留白并附高清原图核验，窄栏宽表与 5 列以上长文本汇总表自适应拆表，保护显著性星号与正文货币美元符；支持免扩展库通用环境下的多页公式紧裁拼条、零报错独立公式块还原，并可按需生成「跨页符号溯源微表 + 物理意义拆解」。
-- **关键引文追索雷达**：二轮问答遇转引数据自动调取文末完整参考文献题录，支持按需精选 2–3 篇最值得顺藤摸瓜精读的方法底座与核心对标基石引文。
+- **复杂表格还原、公式拼条与跨页符号字典**：中文三线表自动放宽表底与表注留白并附高清原图核验，窄栏宽表与 5 列以上长文本汇总表自适应拆表，保护显著性星号与正文货币美元符；支持无 PyMuPDF 且无 Pillow 环境下的多页公式紧裁拼条（附页码式号标题条）与 PNG 网格切片、零报错独立公式块还原，并可按需生成「跨页符号溯源微表 + 物理意义拆解」。
+- **关键引文追索雷达**：二轮问答遇转引数据自动调取完整题录（同时兼容数字编号制、Author-Year 制与中文法学当页脚注），支持按需精选 2–3 篇最值得顺藤摸瓜精读的方法底座与核心对标基石引文。
 - **异常文献体检与白色极小字防注入剥离**：在满血环境与无扩展库通用环境下均能自动识别未嵌入方正字体异常、老扫描脏文字层与缺字页；自动扫描全篇白色/极小号隐藏指令，在速览顶部逐页披露篡改意图并在正文节选中物理剥离。
 
 ## 安装方式
@@ -16,15 +16,15 @@
 ### 方式一：玻尔科学空间网页端（零配置）
 
 1. 进入 **智能体广场 → 我的 Skill → + 添加 Skill**；
-2. 上传 `paper-glance-deep-read-v1.7.zip` 并开启启用开关（在玻尔中可搭配 `DeepSeek V4.1 Flash 1214` 使用）。
+2. 上传 `paper-glance-deep-read-v1.7.1.zip` 并开启启用开关（在玻尔中可搭配 `DeepSeek V4.1 Flash 1214` 使用）。
 
 ### 方式二：玻尔科学空间桌面客户端（macOS / Windows）
 
-直接将 `paper-glance-deep-read-v1.7.zip` 或解压后的目录发给客户端内助手，让其自动安装到当前生效的本地技能目录。
+直接将 `paper-glance-deep-read-v1.7.1.zip` 或解压后的目录发给客户端内助手，让其自动安装到当前生效的本地技能目录。
 
 ### 方式三：其他兼容 Agent Skills 的工具
 
-克隆本仓库或下载 Release 中的 `paper-glance-deep-read-v1.7.zip` 解压后，将整个 `paper-glance-deep-read/` 目录放入对应工具的技能目录（如 `~/.dsh/skills/`、`~/.claude/skills/`、`~/.codex/skills/` 或项目 `.agents/skills/`）即可识别。
+克隆本仓库或下载 Release 中的 `paper-glance-deep-read-v1.7.1.zip` 解压后，将整个 `paper-glance-deep-read/` 目录放入对应工具的技能目录（如 `~/.dsh/skills/`、`~/.claude/skills/`、`~/.codex/skills/` 或项目 `.agents/skills/`）即可识别。
 
 ## 使用方法
 
@@ -42,9 +42,10 @@
 ## 运行环境说明（可选）
 
 - **云端 / 网页环境**：无需任何本地配置，开箱即用。
-- **本地环境**：脚本仅依赖 **Python 3（≥ 3.8）**，其余扩展组件均为可选：
-  - **PyMuPDF（推荐）**：提供最佳双栏还原、表格抽取与高清切图体验。Windows 执行 `python -m pip install --user pymupdf`；macOS / Linux 执行 `python3 -m pip install --user pymupdf`（macOS 14/15 如提示 `externally-managed-environment`，可改用虚拟环境或追加 `--break-system-packages`）。
-  - **Poppler（轻量替代）**：未装 PyMuPDF 时可由 `pdftotext` / `pdftoppm` 完成解析与出图。macOS 执行 `brew install poppler`（脚本自动探测 `/opt/homebrew/bin` 与 `/usr/local/bin`）；Linux 执行 `apt install poppler-utils`。
+- **本地环境**：脚本全量兼容 **Python 3（≥ 3.8，含 macOS 系统默认 Python 3.9）** 标准库，无 Pillow 亦可完成公式拼条与图像切片；其余解析与渲染后端均为可选自动降级：
+  - **PyMuPDF（推荐）**：提供最佳双栏还原、表格抽取与高清切图体验（兼容新旧版本 API）。Windows 执行 `python -m pip install --user pymupdf`；macOS / Linux 执行 `python3 -m pip install --user pymupdf`（macOS 14/15 如提示 `externally-managed-environment`，可改用虚拟环境或追加 `--break-system-packages`）。
+  - **Poppler（轻量替代）**：未装 PyMuPDF 时可由 `pdftotext` / `pdftoppm` 完成解析与出图。macOS 执行 `brew install poppler`（脚本自动探测 `/opt/homebrew/bin` 与 `/usr/local/bin`）；Linux 执行 `apt install poppler-utils`；Windows 自动探测常见安装目录与 conda `Library\bin`。
+  - **纯 Python / 纯文本宿主兜底**：既无 PyMuPDF 也无 Poppler 时自动兼容 `pdfplumber` / `pypdf` 抽取文本；无视觉能力的纯文本宿主与非 PDF 输入亦平滑降级不报错。
 
 ## 目录结构
 

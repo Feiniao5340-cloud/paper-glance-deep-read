@@ -8,7 +8,7 @@ Usage:
   python query.py DOC_DIR --section "3.2"
   python query.py DOC_DIR --table T2
   python query.py DOC_DIR --outline | --figures | --tables | --equations | --refs
-  python query.py DOC_DIR --ref 61  (or --ref 12,23,61 for fast bibliography lookup)
+  python query.py DOC_DIR --ref 61  (supports numeric 12,23,61 or Author-Year "Acemoglu 2019" / footnote lookup)
   python query.py DOC_DIR --regex "\\d+(\\.\\d+)?%"
   python query.py DOC_DIR --verify-quote "exact snippet" [--page 5] [--block p5.b12]
 """
@@ -158,7 +158,7 @@ def main():
     ap.add_argument("--page", type=int)
     ap.add_argument("--section")
     ap.add_argument("--table")
-    ap.add_argument("--ref", help="lookup specific reference number(s), e.g. 61 or 12,23,61")
+    ap.add_argument("--ref", help="lookup reference(s) by number (61 or 12,23,61) or Author-Year ('Acemoglu 2019'; supports footnotes)")
     ap.add_argument("--regex")
     ap.add_argument("--verify-quote")
     ap.add_argument("--width", type=int, default=600)
@@ -230,33 +230,68 @@ def main():
             print(f"[{r['block']}] (p{r.get('page', '?')}) {r['text'][:300]}")
         return
     if a.ref:
-        wanted = [x.strip().strip("[]()") for x in re.split(r"[,，\s]+", str(a.ref)) if x.strip().strip("[]()")]
+        raw_ref = str(a.ref).strip()
+        # Split multiple numeric refs on comma/space (e.g., "12,23,61"); for Author-Year strings split only on ';'
+        if re.fullmatch(r"[\s,，\[\]()\dA-Za-z]+", raw_ref) and all(
+            re.fullmatch(r"[A-Za-z]?\d{1,4}", x.strip("[]()"))
+            for x in re.split(r"[,，;\s]+", raw_ref) if x.strip("[]()")
+        ):
+            wanted = [x.strip().strip("[]()") for x in re.split(r"[,，;\s]+", raw_ref) if x.strip().strip("[]()")]
+        else:
+            wanted = [x.strip() for x in re.split(r"[;；]+", raw_ref) if x.strip()]
         refs = d.get("references", [])
-        found_any = False
+        footnotes = d.get("footnotes", [])
         for target in wanted:
             matched = []
-            num_pat = re.compile(rf"^\s*(?:\[{re.escape(target)}\]|{re.escape(target)}[.)]\s+)", re.I)
-            for r in refs:
-                rtxt = (r.get("text") or "").strip()
-                if num_pat.match(rtxt) or (target.isdigit() and r.get("n") == int(target) and re.match(r"^\s*\[?\d+", rtxt)):
-                    matched.append((r.get("page"), r.get("block"), rtxt))
-            if not matched:
-                # Fallback scan across all reference blocks in case an entry remained merged
-                any_pat = re.compile(rf"(?:^|\s)(?:\[{re.escape(target)}\]|{re.escape(target)}\.\s)\s*(.+?)(?=(?:\s\[\d+\]|\s\d{{1,3}}\.\s+[A-Z\u4e00-\u9fff]|$))", re.S)
-                for b in blocks:
-                    if b.get("type") == "reference":
-                        m = any_pat.search(b.get("text") or "")
-                        if m:
-                            matched.append((b.get("page"), b.get("id"), f"[{target}] {m.group(1).strip()}"))
-                            break
-            if matched:
-                found_any = True
-                for pg, blk, rtxt in matched[:2]:
-                    print(f"REF [{target}] | 第 {pg} 页 [{blk}]: {rtxt[:420]}")
+            is_num = bool(re.fullmatch(r"[A-Za-z]?\d{1,4}", target))
+            if is_num:
+                num_pat = re.compile(rf"^\s*(?:\[{re.escape(target)}\]|{re.escape(target)}[.)]\s+)", re.I)
+                for r in refs:
+                    rtxt = (r.get("text") or "").strip()
+                    has_explicit_num = bool(re.match(r"^\s*(?:\[\d{1,4}\]|\d{1,4}[.)]\s)", rtxt))
+                    if num_pat.match(rtxt) or (not has_explicit_num and target.isdigit() and r.get("n") == int(target)):
+                        matched.append(("REF", r.get("page"), r.get("block"), rtxt))
+                if not matched:
+                    any_pat = re.compile(
+                        rf"(?:^|\s)(?:\[{re.escape(target)}\]|{re.escape(target)}\.\s)\s*(.+?)(?=(?:\s\[\d+\]|\s\d{{1,3}}\.\s+[A-Z\u4e00-\u9fff]|$))",
+                        re.S,
+                    )
+                    for b in blocks:
+                        if b.get("type") == "reference":
+                            m = any_pat.search(b.get("text") or "")
+                            if m:
+                                matched.append(("REF", b.get("page"), b.get("id"), f"[{target}] {m.group(1).strip()}"))
+                                break
+                if not matched and footnotes:
+                    # Fallback for Chinese law / humanities journals whose citations live in per-page footnotes
+                    fn_pat = re.compile(rf"^\s*(?:\[{re.escape(target)}\]|（{re.escape(target)}）|\({re.escape(target)}\)|{re.escape(target)}[.)、\s])")
+                    for fn in footnotes:
+                        ftxt = (fn.get("text") or "").strip()
+                        if fn_pat.match(ftxt):
+                            matched.append(("FOOTNOTE", fn.get("page"), fn.get("block"), ftxt))
             else:
-                print(f"REF [{target}]: NOT_FOUND in parsed reference list (try query.py --page <last_pages>)")
-        if found_any:
-            return
+                # Author-Year / keyword lookup across references first, then footnotes (e.g., "Acemoglu 2019", "张三 2021")
+                q_terms = [t.lower() for t in re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{2,}", target) if t.lower() not in ("et", "al", "and")]
+                if not q_terms:
+                    q_terms = [target.lower()]
+                years = [t for t in q_terms if re.fullmatch(r"(?:19|20)\d{2}", t)]
+                scored = []
+                for kind, pool_list in (("REF", refs), ("FOOTNOTE", footnotes)):
+                    for item in pool_list:
+                        itxt = (item.get("text") or "").strip()
+                        ilow = itxt.lower()
+                        hits = sum(1 for qt in q_terms if qt in ilow)
+                        if hits == len(q_terms) or (hits >= max(1, len(q_terms) - 1) and (not years or any(y in ilow for y in years))):
+                            bonus = (2 if kind == "REF" else 0) + (2 if hits == len(q_terms) else 0)
+                            scored.append((hits + bonus, kind, item.get("page"), item.get("block"), itxt))
+                scored.sort(key=lambda x: -x[0])
+                for _, kind, pg, blk, itxt in scored[:3]:
+                    matched.append((kind, pg, blk, itxt))
+            if matched:
+                for kind, pg, blk, rtxt in matched[:3]:
+                    print(f"{kind} [{target}] | 第 {pg} 页 [{blk}]: {rtxt[:420]}")
+            else:
+                print(f"REF [{target}]: NOT_FOUND in parsed reference/footnote list (try query.py <work_dir> \"<author>\" or --page <last_pages>)")
         return
     types = set(a.type.split(",")) if a.type else None
     pool = [b for b in blocks if not types or b["type"] in types]

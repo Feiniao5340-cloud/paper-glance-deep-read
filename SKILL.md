@@ -1,13 +1,13 @@
 ---
 name: paper-glance-deep-read
-description: "科研论文极速极简速览与看图精读助手（v1.7）。默认按 30 秒体裁自适应极简速览规范（自动识别原创实验/实证、综述/指南、纯理论建模三类体裁并支持带问题对焦筛选，主指标绝对值与成立条件完整优先，动态 1 行追问底栏）输出高价值决策信息；按需懒加载展开分节精读、矢量图防截断读数、中文三线表原图核验、窄栏长表拆分、实验/计算复现配方提取、多公式拼条与跨页符号字典及关键引文追索，全面支持通用环境下的方正未嵌字体、老扫描脏文字层、图片型投稿表单去噪与白色极小字防注入全页剥离预警。"
+description: "科研论文极速极简速览与看图精读助手（v1.7.1）| Scientific PDF paper glance, deep read, figure/table/equation extraction, reproduction protocol & citation lookup. 默认按 30 秒体裁自适应极简速览规范输出高价值决策信息；按需懒加载展开分节精读、矢量图防截断读数、中文三线表原图核验、窄栏拆表、实验/计算复现配方、多公式拼条与跨页符号字典及关键引文追索，支持全环境未嵌字体、老扫描脏文字层、图片附页去噪与防注入全页剥离。"
 ---
 
-# 论文极速极简速览与看图精读助手（paper-glance-deep-read v1.7）
+# 论文极速极简速览与看图精读助手（paper-glance-deep-read v1.7.1）
 
-专注把一篇科研论文**30 秒速览按体裁抓准重点、按需深读把图表公式与复现细节读透**：首次打开或用户要求速览时，严格按**体裁自适应「文献速览」5 模块骨架与整卡字数红线**输出最高价值决策信息（在 403px / Mac 窄栏中控在 1.5–2 屏内，绝不逐节复述全文，且确保主要绝对指标与成立条件完整）；用户进一步追问时，按需懒加载展开分节精读、逐图读数、三线表/宽表还原、**实验/计算复现配方提取**、**公式跨页符号字典拆解**或**关键基石引文追索**。所有结论以论文原文与原图为唯一依据，附清晰的 PDF 物理页码与图号。
+专注把一篇科研论文**30 秒速览按体裁抓准重点、按需深读把图表公式与复现细节读透**：首次打开或用户要求速览时，严格按**体裁自适应「文献速览」5 模块骨架与整卡字数红线**输出最高价值决策信息（在桌面端/网页端窄栏中控在 1.5–2 屏内，绝不逐节复述全文，且确保主要绝对指标与成立条件完整）；用户进一步追问时，按需懒加载展开分节精读、逐图读数、三线表/宽表还原、**实验/计算复现配方提取**、**公式跨页符号字典拆解**或**关键基石引文追索**。所有结论以论文原文与原图为唯一依据，附清晰的 PDF 物理页码与图号。
 
-`SKILL_DIR` 为本文件所在目录。所有脚本仅依赖 Python 3 标准库，环境存在 PyMuPDF / pdfplumber / poppler / tesseract 时自动提速并启用高清视觉出图与底层隐藏文字扫描。
+`SKILL_DIR` 为本文件所在目录的绝对路径（运行命令时请直接替换为实际绝对路径，不要假设 Shell 已预设环境变量）。所有脚本仅依赖 Python 3（≥ 3.8）标准库，环境存在 PyMuPDF / pdfplumber / poppler / pypdf / tesseract 时自动选择最优后端并启用高清视觉出图与底层隐藏文字扫描。
 
 ## 红线纪律（任何模式均不可突破）
 
@@ -34,10 +34,11 @@ description: "科研论文极速极简速览与看图精读助手（v1.7）。�
 
 ### 轨道 A：本地 PDF + 可执行脚本（桌面端 / 网页端满血版）
 
-拿到 PDF 文件路径时，只跑一条入口命令完成体检、双栏还原、200/220 DPI 高清矢量图与表格裁剪、全篇公式索引及低质量页出图（macOS / Linux 优先使用 `python3`；Windows 优先使用 `python`，避免触发微软商店 `python3` 空壳桩）：
+拿到 PDF 文件路径时，只跑一条入口命令完成体检、双栏还原、200/220 DPI 高清矢量图与表格裁剪、全篇公式索引及低质量页出图。**跨系统命令注意**：macOS / Linux 用 `python3`，Windows（PowerShell / cmd）用 `python`（避免触发微软商店 `python3` 空壳桩）；`<work_dir>` 优先放到系统临时目录（如 `/tmp/paper_triage_<name>` 或 Windows `%TEMP%\paper_triage_<name>`），避免污染用户桌面或代码仓库：
 
 ```bash
-python3 "$SKILL_DIR/scripts/paper_triage.py" "<pdf_path>" --out "<work_dir>" --mode glance
+# macOS / Linux 用 python3，Windows 用 python；将 <SKILL_DIR> 替换为本技能实际路径
+python3 "<SKILL_DIR>/scripts/paper_triage.py" "<pdf_path>" --out "<work_dir>" --mode glance
 ```
 
 - **先读精简总览**：优先读取 `<work_dir>/triage_card_input.md`（已包含篇幅档位、学科与**论文体裁路由（原创实验/综述/纯理论）**、乱码/缺字/老扫描脏文字层告警、已剥离隐藏注入后的前/中/后关键节选、主图完整题注、双轨章节骨架、去噪图表清单及**全篇公式编号分布索引**）。**首轮做默认文献速览时，绝不读取 `references/` 下的任何子文件，保持 2 步极速成卡！**
@@ -46,27 +47,30 @@ python3 "$SKILL_DIR/scripts/paper_triage.py" "<pdf_path>" --out "<work_dir>" --m
   - **裁图异常止损**：若任意单图/单表裁图边缘疑似被截断、缺末行或图内图号与文件名不一致，**立即弃用该裁图**，改用 `visual_tools.py render` 查看对应整页原图（若提示可能跨页，同时核对前页）。
   - 仅当单张多面板大图含 4 个以上密集小面板且 200 DPI 原图仍看不清局部刻度时，才调用 **1 次**内置切片命令：
   ```bash
-  python3 "$SKILL_DIR/scripts/visual_tools.py" split "<work_dir>/visual_fallback/figure-F2-p4.png" --grid 2x2 --out "<work_dir>/tiles"
+  python3 "<SKILL_DIR>/scripts/visual_tools.py" split "<work_dir>/visual_fallback/figure-F2-p4.png" --grid 2x2 --out "<work_dir>/tiles"
   ```
 - **精准查证与引文快查不靠背**：回答具体问题或核查转引题录前，按需用 `query.py` 定向检索：
   ```bash
-  python3 "$SKILL_DIR/scripts/query.py" "<work_dir>" "关键词" -k 6
-  python3 "$SKILL_DIR/scripts/query.py" "<work_dir>" --outline | --figures | --table T1 | --page 4 | --section "3"
-  python3 "$SKILL_DIR/scripts/query.py" "<work_dir>" --ref 61          # 一步调取文末参考文献 [61]（支持 --ref 12,23,61）
-  python3 "$SKILL_DIR/scripts/query.py" "<work_dir>" --verify-quote "原文短引" --page 4
+  python3 "<SKILL_DIR>/scripts/query.py" "<work_dir>" "关键词" -k 6
+  python3 "<SKILL_DIR>/scripts/query.py" "<work_dir>" --outline | --figures | --table T1 | --page 4 | --section "3"
+  python3 "<SKILL_DIR>/scripts/query.py" "<work_dir>" --ref 61                # 数字制快查（支持 --ref 12,23,61）
+  python3 "<SKILL_DIR>/scripts/query.py" "<work_dir>" --ref "Acemoglu 2019"   # Author-Year 制与中文法学脚注快查
+  python3 "<SKILL_DIR>/scripts/query.py" "<work_dir>" --verify-quote "原文短引" --page 4
   ```
-- **若需核对多页复杂公式（特别是体检提示含 MathType/私用区符号页时），优先 1 条命令调用 `eq-crop` 一键裁图拼条**（无论本地有 PyMuPDF 还是云端仅 Poppler+Pillow，均自动按 260 DPI 仅紧裁公式区域并竖向拼成 2–6 张高清晰条带图 `eq-strip-01.png…`；**直接看这些 260 DPI 条带图即可，不要对条带图再反复 `split`，也不要反复用 `pdftotext` 试探乱码文本层**）：
+- **若需核对多页复杂公式（特别是体检提示含 MathType/私用区符号页时），优先 1 条命令调用 `eq-crop` 一键裁图拼条**（无论本地有 PyMuPDF 还是云端仅含 Poppler 且无 Pillow，均自动按 260 DPI 紧裁公式区域并竖向拼成带页码式号条的 2–6 张高清条带图 `eq-strip-01.png…`；**直接看这些 260 DPI 条带图即可，不要对条带图再反复 `split`，也不要反复用 `pdftotext` 试探乱码文本层**）：
   ```bash
-  python3 "$SKILL_DIR/scripts/visual_tools.py" eq-crop "<pdf_path>" --pages 31,44,48,69,83,116-117 --out "<work_dir>/eq_strips" --dpi 260
+  python3 "<SKILL_DIR>/scripts/visual_tools.py" eq-crop "<pdf_path>" --pages 31,44,48,69,83,116-117 --out "<work_dir>/eq_strips" --dpi 260
   ```
 - 若需核对特定页的表格或非公式整页，最多调用 **1 次**内置按页渲染（合并页码、单轮不超过 3—4 页）：
   ```bash
-  python3 "$SKILL_DIR/scripts/visual_tools.py" render "<pdf_path>" --pages 6,9,18 --out "<work_dir>/extra_pages" --dpi 220
+  python3 "<SKILL_DIR>/scripts/visual_tools.py" render "<pdf_path>" --pages 6,9,18 --out "<work_dir>/extra_pages" --dpi 220
   ```
 
-### 轨道 B：仅粘贴文本 / 无脚本环境（零报错优雅降级）
+### 轨道 B：受限宿主 / 无视觉模型 / 非 PDF 输入（零报错优雅降级）
 
-当用户只贴了文本或环境无法执行脚本时，不报错空等：直接按下方两档形态作答，开头一句交代未见本地原图的边界，遇乱码或双栏串行主动提示核对原页。
+- **仅粘贴文本或无脚本环境**：不报错空等，直接按下方两档形态作答，开头一句交代未见原页图像的边界，遇乱码或双栏串行主动提示核对原页。
+- **可执行脚本但当前模型/终端不支持视觉看图（纯文本宿主）**：正常跑 `paper_triage.py` 读取 `triage_card_input.md`、`tables/Tn.md` 与 `query.py`，**不要反复尝试调用看图工具报错**；凡涉及图中曲线读数或高风险中文三线表，如实标明「当前对话环境未启用看图能力，以下数值来自文本层抽取，建议核对原页表/图」。
+- **非 PDF 学术输入（`.docx` / `.md` / 论文截图 / 网页文本）**：不要强行调用 `paper_triage.py`，直接读取文本或图片内容，按下方同一套体裁自适应速览骨架与红线纪律交付。
 
 ## 默认输出：体裁自适应极简「文献速览」标准规范（30 秒读完，首轮绝不加戏）
 
@@ -116,9 +120,9 @@ python3 "$SKILL_DIR/scripts/paper_triage.py" "<pdf_path>" --out "<work_dir>" --m
 ### 3. 中英文与三大学科适配规则
 
 - **中英文语言适配**：
-  - 中文论文：用中文输出，守住 260–360 / 400–560 / 550–720 字参考区间与总字数硬上限；
-  - 英文论文 + 中文提问（默认）：用中文输出极简速览卡，核心专有名词/模型名/统计缩写保留英文（如 DFT、RCT、HR、CCT），守住中文 3 档总字数硬上限；
-  - 英文论文 + 英文提问：按同一 5 模块骨架用英文输出（`Core Takeaway` / `Quick Tags` / `3 Key Findings` / `Key Limitations` / `Read or Skip` & `Jump Links` + 文末 `Expand section-by-section deep read / Parse key figures & tables`），守住 ≤ 260 / ≤ 380 / ≤ 480 words 上限。
+  - 中文论文：用中文输出，按 **240–320 / 380–510 / 520–650 字**写作目标落笔，守住 **380 / 600 / 760 字**速览正文硬上限（顶部 `⚠ 体检提醒` 独立计外）；
+  - 英文论文 + 中文提问（默认）：用中文输出极简速览卡，核心专有名词/模型名/统计缩写保留英文（如 DFT、RCT、HR、CCT），守住上述中文 3 档硬上限；
+  - 英文论文 + 英文提问：按同一 5 模块骨架用英文输出（`Core Takeaway` / `Quick Tags` / `3 Key Findings` / `Key Limitations` / `Read or Skip` & `Jump Links` + 贴合体裁的 1 行动态英文菜单，如原创实验用 `Expand deep read / Parse figures & tables / Extract reproduction protocol`，综述用 `Expand by route / Extract summary table / Trace key references`），守住 **≤ 240 / ≤ 360 / ≤ 450 words** 上限。
 - **三大学科口径适配（标签条 + 3 条发现）**：
   - **理工 / 计算 / 工程实验**：标签条写 `学科与类型｜核心方法/范式｜样本/实验体系｜证据强度`（例：`电化学材料｜实验+DFT｜NCM111–811 水热体系｜多表征+热力学验证`）；3 条发现突出核心定量结果/机理与成立工况。
   - **医学 / 临床 / 生命科学**：标签条写 `研究设计｜人群与样本量｜干预/对照｜证据层级`（例：`循证医学网状Meta｜21项RCT共16万例CKD患者｜SGLT2i vs 安慰剂｜高-中等证据`）；3 条发现突出主要终点效应量（OR/RR/HR + 95%CI）与人群/随访边界，明确区分临床结局与体外/动物外推。

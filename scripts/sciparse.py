@@ -5,7 +5,7 @@ Usage:
   python3 sciparse.py PDF [--out DIR] [--ocr auto|force|off] [--lang eng+chi_sim]
                           [--pages 1-5,8] [--dpi 300] [--max-ocr-pages 40]
 
-Writes into DIR (default /app/work/parse/<pdf-stem>):
+Writes into DIR (default <tempdir>/paper_glance_parse/<pdf-stem>):
   doc.json     structured result: pages, blocks (reading order), sections outline,
                tables (cell grid), figures, equations, footnotes, references, warnings
   doc.md       reading-order markdown; every block is prefixed with its evidence id
@@ -17,8 +17,11 @@ Backends (auto-selected, best first): PyMuPDF -> pdfplumber -> poppler pdftotext
 -bbox-layout -> tesseract OCR (per page, for pages without a usable text layer).
 Only the Python standard library is strictly required; every backend is optional.
 """
+from __future__ import annotations
+
 import argparse
 import csv
+import glob
 import hashlib
 import io
 import json
@@ -36,7 +39,7 @@ from collections import Counter, defaultdict
 sys.dont_write_bytecode = True
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 # --------------------------------------------------------------------------------------
 # small helpers
@@ -55,8 +58,27 @@ _EXTRA_POSIX_TOOL_DIRS = (
 )
 
 
+def _extra_windows_tool_dirs():
+    dirs = [
+        r"C:\Program Files\Tesseract-OCR",
+        r"C:\Program Files (x86)\Tesseract-OCR",
+        os.path.expanduser(r"~\scoop\shims"),
+        r"C:\ProgramData\chocolatey\bin",
+        os.path.join(sys.prefix, "Library", "bin"),
+        os.path.join(sys.prefix, "Scripts"),
+    ]
+    for pat in (
+        r"C:\Program Files\poppler*\Library\bin",
+        r"C:\Program Files\poppler*\bin",
+        r"C:\poppler*\Library\bin",
+        r"C:\tools\poppler*\Library\bin",
+    ):
+        dirs.extend(sorted(glob.glob(pat), reverse=True))
+    return dirs
+
+
 def find_tool(name):
-    """Locate an external CLI binary, probing macOS Homebrew/MacPorts dirs when GUI apps strip PATH."""
+    """Locate an external CLI binary across PATH plus macOS Homebrew/MacPorts & common Windows install dirs."""
     found = shutil.which(name)
     if found:
         return found
@@ -65,6 +87,13 @@ def find_tool(name):
             cand = os.path.join(d, name)
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
                 return cand
+    else:
+        names = [name] if name.lower().endswith(".exe") else [name + ".exe", name]
+        for d in _extra_windows_tool_dirs():
+            for nm in names:
+                cand = os.path.join(d, nm)
+                if os.path.isfile(cand):
+                    return cand
     return None
 
 
@@ -292,7 +321,8 @@ def load_pymupdf(path, pages_wanted, password=None):
     for pno in pages_wanted:
         page = doc[pno - 1]
         W, H = page.rect.width, page.rect.height
-        d = page.get_text("dict", flags=fitz.TEXT_PRESERVE_LIGATURES * 0 | fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP)
+        txt_flags = getattr(fitz, "TEXT_PRESERVE_WHITESPACE", 1) | getattr(fitz, "TEXT_MEDIABOX_CLIP", 0)
+        d = page.get_text("dict", flags=txt_flags)
         lines = []
         for blk in d.get("blocks", []):
             if blk.get("type", 0) != 0:
@@ -391,13 +421,13 @@ def load_pdfplumber(path, pages_wanted, password=None):
         hrules += [[float(r["x0"]), float(r["top"]), float(r["x1"]), float(r["bottom"])] for r in p.rects
                    if (r["bottom"] - r["top"]) < 2.5 and (r["x1"] - r["x0"]) > 15]
         drawings = [[float(r["x0"]), float(r["top"]), float(r["x1"]), float(r["bottom"])] for r in (p.rects + p.curves)][:4000]
-        pages.append({"page": pno, "width": W, "height": H, "rotation": 0, "lines": lines, "images": images,
+        pages.append({"page": pno, "width": W, "height": H, "rotation": int(getattr(p, "rotation", 0) or 0), "lines": lines, "images": images,
                       "drawings": drawings, "hrules": hrules, "source": "pdfplumber"})
     pdf.close()
     return meta, pages
 
 
-def load_pdftotext(path, pages_wanted, password=None):
+def load_pdftotext(path, pages_wanted, password=None, pages_spec=None):
     exe = find_tool("pdftotext")
     if not exe:
         raise RuntimeError("pdftotext not available")
@@ -416,7 +446,16 @@ def load_pdftotext(path, pages_wanted, password=None):
         m = re.search(r"Pages:\s+(\d+)", info.stdout)
         n = int(m.group(1)) if m else None
     meta["page_count"] = n
-    cmd = [exe, "-bbox-layout", "-enc", "UTF-8"] + (["-upw", password] if password else []) + [path, "-"]
+    cmd = [exe, "-bbox-layout", "-enc", "UTF-8"]
+    start_pi = 1
+    if pages_spec and pages_wanted:
+        lo_p, hi_p = min(pages_wanted), max(pages_wanted)
+        if n is not None:
+            hi_p = min(hi_p, n)
+        if lo_p <= hi_p:
+            cmd += ["-f", str(lo_p), "-l", str(hi_p)]
+            start_pi = lo_p
+    cmd += (["-upw", password] if password else []) + [path, "-"]
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=300)
     if r.returncode != 0:
@@ -424,7 +463,7 @@ def load_pdftotext(path, pages_wanted, password=None):
     html = r.stdout
     pages = []
     import html as htmlmod
-    for pi, pm in enumerate(re.finditer(r'<page width="([\d.]+)" height="([\d.]+)">(.*?)</page>', html, re.S), start=1):
+    for pi, pm in enumerate(re.finditer(r'<page width="([\d.]+)" height="([\d.]+)">(.*?)</page>', html, re.S), start=start_pi):
         if pi not in pages_wanted:
             continue
         W, H, body = float(pm.group(1)), float(pm.group(2)), pm.group(3)
@@ -441,7 +480,69 @@ def load_pdftotext(path, pages_wanted, password=None):
         pages.append({"page": pi, "width": W, "height": H, "rotation": 0, "lines": lines, "images": [], "drawings": [],
                       "hrules": [], "source": "pdftotext"})
     if meta["page_count"] is None:
-        meta["page_count"] = len(re.findall(r"<page ", html))
+        meta["page_count"] = (start_pi - 1) + len(re.findall(r"<page ", html))
+    return meta, pages
+
+
+def load_pypdf(path, pages_wanted, password=None):
+    """Pure-Python text-only fallback using pypdf or PyPDF2 when PyMuPDF, pdfplumber & Poppler are all absent."""
+    try:
+        import pypdf as _pypdf
+        be_name = "pypdf"
+    except Exception:
+        import PyPDF2 as _pypdf  # type: ignore
+        be_name = "PyPDF2"
+    reader = _pypdf.PdfReader(path)
+    if getattr(reader, "is_encrypted", False):
+        ok = reader.decrypt(password or "")
+        if not ok:
+            raise PermissionError("PDF is password protected (user password required)")
+    raw_meta = {}
+    try:
+        for k, v in (reader.metadata or {}).items():
+            if v:
+                raw_meta[str(k).lstrip("/").lower()] = str(v)
+    except Exception:
+        pass
+    n = len(reader.pages)
+    meta = {
+        "backend": be_name,
+        "backend_version": getattr(_pypdf, "__version__", "?"),
+        "page_count": n,
+        "metadata": raw_meta,
+        "pdf_outline": [],
+    }
+    pages = []
+    for pno in pages_wanted:
+        if pno < 1 or pno > n:
+            continue
+        pg = reader.pages[pno - 1]
+        try:
+            W = float(pg.mediabox.width) or 595.0
+            H = float(pg.mediabox.height) or 842.0
+        except Exception:
+            W, H = 595.0, 842.0
+        rot = int(getattr(pg, "rotation", 0) or 0)
+        try:
+            raw_txt = pg.extract_text() or ""
+        except Exception:
+            raw_txt = ""
+        raw_lines = [clean_text(ln) for ln in raw_txt.splitlines() if clean_text(ln).strip()]
+        lines = []
+        step_y = min(14.0, (H * 0.84) / max(1, len(raw_lines)))
+        y = H * 0.08
+        for txt in raw_lines:
+            lines.append({
+                "text": txt, "rich": txt,
+                "bbox": [W * 0.08, round(y, 1), W * 0.92, round(y + max(8.0, step_y * 0.85), 1)],
+                "size": 10.0, "bold": False, "italic": False, "math": 0.0,
+                "fonts": [], "dir": (1, 0), "conf": None,
+            })
+            y += step_y
+        pages.append({
+            "page": pno, "width": W, "height": H, "rotation": rot,
+            "lines": lines, "images": [], "drawings": [], "hrules": [], "source": "pypdf",
+        })
     return meta, pages
 
 
@@ -454,7 +555,7 @@ def render_page_png(path, pno, dpi, outpng, password=None):
         doc = fitz.open(path)
         if doc.needs_pass:
             doc.authenticate(password or "")
-        pix = doc[pno - 1].get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+        pix = doc[pno - 1].get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), colorspace=fitz.csGRAY)
         pix.save(outpng)
         doc.close()
         return True
@@ -870,7 +971,7 @@ def join_lines(lines, rich=False):
         if re.search(r"[A-Za-z]-$", out) and re.match(r"^\s*[a-z]", t):
             # dehyphenate soft line-break hyphens (keep real compounds like 'state-of-the-art' when next is capital)
             out = out[:-1] + t.lstrip()
-        elif re.search(r"[\u3400-\u9fff，。；：、）]$", out) and re.match(r"^\s*[\u3400-\u9fff（]", t):
+        elif re.search(r"[\u3040-\u30ff\u3400-\u9fff，。；：、）」』】》]$", out) and re.match(r"^\s*[\u3040-\u30ff\u3400-\u9fff（「『【《]", t):
             out = out + t.lstrip()
         else:
             out = out + " " + t.lstrip()
@@ -1286,21 +1387,34 @@ def table_to_md(rows):
 
 def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_ocr_pages=40, password=None,
           backend="auto", workers=3):
+    _utf8_stdio()
     t0 = time.time()
     os.makedirs(out_dir, exist_ok=True)
     warnings = []
+    h = hashlib.sha256()
+    file_bytes = 0
+    head_bytes = b""
+    tail_bytes = b""
     with open(path, "rb") as fh:
-        raw = fh.read()
-    sha = hashlib.sha256(raw).hexdigest()
-    if not raw[:1024].lstrip().startswith(b"%PDF") and b"%PDF" not in raw[:1024]:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            if len(head_bytes) < 4096:
+                head_bytes += chunk[: 4096 - len(head_bytes)]
+            tail_bytes = (tail_bytes + chunk)[-4096:]
+            h.update(chunk)
+            file_bytes += len(chunk)
+    sha = h.hexdigest()
+    if not head_bytes[:1024].lstrip().startswith(b"%PDF") and b"%PDF" not in head_bytes[:1024]:
         warnings.append("file does not start with %PDF header; may not be a PDF")
-    if b"/Encrypt" in raw[-4096:] or b"/Encrypt" in raw[:4096]:
+    if b"/Encrypt" in tail_bytes or b"/Encrypt" in head_bytes:
         warnings.append("PDF has an /Encrypt dictionary (encrypted); text extraction may be restricted")
     # page count
     meta = None
     pages = None
     errors = []
-    order = ["pymupdf", "pdfplumber", "pdftotext"] if backend == "auto" else [backend]
+    order = ["pymupdf", "pdfplumber", "pdftotext", "pypdf"] if backend == "auto" else [backend]
     for be in order:
         try:
             if be == "pymupdf":
@@ -1321,8 +1435,21 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
                     n = len(pp.pages)
                 want = parse_pages_arg(pages_spec, n)
                 meta, pages = load_pdfplumber(path, want, password)
+            elif be == "pdftotext":
+                meta, pages = load_pdftotext(path, set(parse_pages_arg(pages_spec, 10000)), password, pages_spec=pages_spec)
+            elif be == "pypdf":
+                try:
+                    import pypdf as _pypdf
+                except Exception:
+                    import PyPDF2 as _pypdf  # type: ignore
+                rd = _pypdf.PdfReader(path)
+                if getattr(rd, "is_encrypted", False) and not rd.decrypt(password or ""):
+                    raise PermissionError("password required")
+                n = len(rd.pages)
+                want = parse_pages_arg(pages_spec, n)
+                meta, pages = load_pypdf(path, want, password)
             else:
-                meta, pages = load_pdftotext(path, set(parse_pages_arg(pages_spec, 10000)), password)
+                raise ValueError(f"unknown backend: {be}")
             break
         except PermissionError as e:
             errors.append(f"{be}: {e}")
@@ -1658,7 +1785,7 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
         "parser": {"name": "sciparse", "version": VERSION, "backend": meta.get("backend"),
                    "backend_version": str(meta.get("backend_version")), "ocr_lang": lang if ocr_done else None,
                    "seconds": round(time.time() - t0, 2)},
-        "source": {"path": os.path.abspath(path), "sha256": sha, "bytes": len(raw), "page_count": meta.get("page_count"),
+        "source": {"path": os.path.abspath(path), "sha256": sha, "bytes": file_bytes, "page_count": meta.get("page_count"),
                    "pages_parsed": [p["page"] for p in pages], "pdf_metadata": meta.get("metadata", {})},
         "status": "ok" if not warnings else "ok_with_warnings",
         "warnings": warnings,
@@ -1697,7 +1824,13 @@ def default_lang():
         r = subprocess.run([exe, "--list-langs"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=20)
         langs = set((r.stdout or "").split()) | set((r.stderr or "").split())
-        parts = [l for l in ("eng", "chi_sim") if l in langs]
+        parts = []
+        if "eng" in langs:
+            parts.append("eng")
+        if "chi_sim" in langs:
+            parts.append("chi_sim")
+        elif "chi_tra" in langs:
+            parts.append("chi_tra")
         return "+".join(parts) or "eng"
     except Exception:
         return "eng"
@@ -1804,11 +1937,11 @@ def main():
     ap.add_argument("--dpi", type=int, default=300)
     ap.add_argument("--max-ocr-pages", type=int, default=40)
     ap.add_argument("--password", default=None)
-    ap.add_argument("--backend", default="auto", choices=["auto", "pymupdf", "pdfplumber", "pdftotext"])
+    ap.add_argument("--backend", default="auto", choices=["auto", "pymupdf", "pdfplumber", "pdftotext", "pypdf"])
     ap.add_argument("--workers", type=int, default=3)
     a = ap.parse_args()
     stem = re.sub(r"[^\w.-]+", "_", os.path.splitext(os.path.basename(a.pdf))[0])
-    out = a.out or os.path.join("/app/work/parse", stem)
+    out = a.out or os.path.join(tempfile.gettempdir(), "paper_glance_parse", stem)
     doc = parse(a.pdf, out, a.ocr, a.lang, a.pages, a.dpi, a.max_ocr_pages, a.password, a.backend, a.workers)
     sys.exit(0 if doc.get("status") != "failed" else 2)
 
