@@ -146,6 +146,42 @@ def verify_quote(doc, quote: str, page: int | None = None, block_id: str | None 
             print(f"  overlap={ov:.2f} page={b['page']} " + show(b, 260))
 
 
+def _tail_ref_scan(d, blocks, target: str):
+    """Fallback when the reference list was not segmented (e.g. Nature/arXiv layouts without a detected heading):
+    scan the back part of the paper for a numbered bibliography entry like "[61] ..." / "61. Author ..." with a year."""
+    pages = [int(b.get("page") or 0) for b in blocks] or [0]
+    max_p = max(pages)
+    start_p = max(1, int(max_p * 0.2))
+    tail = [b for b in blocks if int(b.get("page") or 0) >= start_p and b.get("type") not in ("caption", "figure_text", "table_text", "heading", "title")]
+    t = re.escape(target)
+    entry_pat = re.compile(
+        rf"(?:^|\n|\s)(?:[\[［]\s*{t}\s*[\]］]|{t}\.)\s*(?=[A-Z\u4e00-\u9fff])((?:(?!\s(?:[\[［]\d{{1,4}}[\]］]|\d{{1,4}}\.)\s*[A-Z\u4e00-\u9fff]).){{12,420}})",
+        re.S,
+    )
+    year_pat = re.compile(r"(?:19|20)\d{2}")
+    author_start = re.compile(
+        r"^(?:[A-Z][A-Za-z\-'’]+,\s?[A-Z]\.|[A-Z]\.\s?(?:[A-Z]\.\s?)*[A-Z][a-z]+|[A-Z][a-z]+\s+[A-Z]{1,3}[,\s]|"
+        r"[A-Z][a-z]+\s+[A-Z][a-z]+(?:\s+and\s|,\s)|[\u4e00-\u9fff]{2,4}[,，、.．])"
+    )
+    # Join consecutive tail blocks so entries wrapped across text blocks (Nature-style running bibliography) stay intact
+    joined, owners = "", []
+    for b in tail:
+        start = len(joined)
+        joined += " " + (b.get("text") or "")
+        owners.append((start, b))
+    for m in entry_pat.finditer(joined):
+        body = m.group(1).strip()
+        if year_pat.search(body) and author_start.match(body):
+            owner = owners[0][1]
+            for st, b in owners:
+                if st <= m.start():
+                    owner = b
+                else:
+                    break
+            return [("REF", owner.get("page"), owner.get("id"), f"[{target}] {body}")]
+    return []
+
+
 def main():
     utf8_stdio()
     ap = argparse.ArgumentParser()
@@ -245,11 +281,18 @@ def main():
             matched = []
             is_num = bool(re.fullmatch(r"[A-Za-z]?\d{1,4}", target))
             if is_num:
-                num_pat = re.compile(rf"^\s*(?:\[{re.escape(target)}\]|{re.escape(target)}[.)]\s+)", re.I)
+                num_pat = re.compile(rf"^\s*(?:[\[［]\s*{re.escape(target)}\s*[\]］]|{re.escape(target)}[.)、]\s*)", re.I)
+                explicit_any = re.compile(r"^\s*(?:[\[［]\s*\d{1,4}\s*[\]］]|\d{1,4}[.)、]\s)")
+                list_has_numbers = sum(1 for r in refs if explicit_any.match(r.get("text") or "")) >= 2
                 for r in refs:
                     rtxt = (r.get("text") or "").strip()
-                    has_explicit_num = bool(re.match(r"^\s*(?:\[\d{1,4}\]|\d{1,4}[.)]\s)", rtxt))
-                    if num_pat.match(rtxt) or (not has_explicit_num and target.isdigit() and r.get("n") == int(target)):
+                    if len(re.sub(r"[\s\[\]［］\d.、)]", "", rtxt)) < 6:
+                        continue  # bare "[12]" marker whose body sits in another layout block
+                    if num_pat.match(rtxt) or (
+                        not list_has_numbers and target.isdigit() and r.get("n") == int(target)
+                        and re.search(r"(?:19|20)\d{2}", rtxt) and re.search(r"[A-Z][a-z]+|[\u4e00-\u9fff]{2,}", rtxt)
+                        and not re.search(r"[。！？]$", rtxt)
+                    ):
                         matched.append(("REF", r.get("page"), r.get("block"), rtxt))
                 if not matched:
                     any_pat = re.compile(
@@ -267,7 +310,7 @@ def main():
                     fn_pat = re.compile(rf"^\s*(?:\[{re.escape(target)}\]|（{re.escape(target)}）|\({re.escape(target)}\)|{re.escape(target)}[.)、\s])")
                     for fn in footnotes:
                         ftxt = (fn.get("text") or "").strip()
-                        if fn_pat.match(ftxt):
+                        if fn_pat.match(ftxt) and len(re.sub(r"[\W\d_⟦⟧?]", "", ftxt)) >= 6:
                             matched.append(("FOOTNOTE", fn.get("page"), fn.get("block"), ftxt))
             else:
                 # Author-Year / keyword lookup across references first, then footnotes (e.g., "Acemoglu 2019", "张三 2021")
@@ -287,6 +330,8 @@ def main():
                 scored.sort(key=lambda x: -x[0])
                 for _, kind, pg, blk, itxt in scored[:3]:
                     matched.append((kind, pg, blk, itxt))
+            if not matched and is_num:
+                matched = _tail_ref_scan(d, blocks, target)
             if matched:
                 for kind, pg, blk, rtxt in matched[:3]:
                     print(f"{kind} [{target}] | 第 {pg} 页 [{blk}]: {rtxt[:420]}")

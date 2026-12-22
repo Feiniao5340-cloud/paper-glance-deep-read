@@ -39,7 +39,7 @@ from collections import Counter, defaultdict
 sys.dont_write_bytecode = True
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 # --------------------------------------------------------------------------------------
 # small helpers
@@ -224,12 +224,22 @@ def assess_page_text_anomaly(lines, raw_joined: str) -> tuple[float, str | None]
         if (0xFF21 <= ord(ch) <= 0xFF3A) or (0xFF41 <= ord(ch) <= 0xFF5A)
     )
 
-    # 1. Historical old-scan dirty OCR layer: fragmented 1-2 char garbage lines or vertical-form brackets + OCR repeat chars
+    # Born-digital formula pages (MathType / LaTeX) split into many 1-2 glyph lines of Latin letters, digits and operators;
+    # they must never be reported as old-scan dirty OCR or shattered fonts
+    math_sym_cnt = len(re.findall(r"[=+\-−×÷·∑∏∫∂∇√≈≠≤≥∞±→∈αβγδεζηθικλμνξπρστυφχψωΓΔΘΛΞΠΣΦΨΩ]", non_space))
+    pua_cnt = sum(1 for ch in non_space if 0xE000 <= ord(ch) <= 0xF8FF)
+    math_heavy = (math_sym_cnt >= 12 and math_sym_cnt / n >= 0.012) or pua_cnt >= 4
+
+    # 1. Historical old-scan dirty OCR layer: fragmented 1-2 CJK-glyph garbage lines or vertical-form brackets + OCR repeat chars
     vert_forms = len(re.findall(r"[︵︶︷︸︹︺︻︼︱︳︴]", non_space))
-    if len(line_texts) >= 20 and cjk_cnt >= 45:
-        short_1_2 = sum(1 for lt in line_texts if len(re.sub(r"\s+", "", lt)) <= 2)
+    if len(line_texts) >= 20 and cjk_cnt >= 45 and not math_heavy:
+        short_1_2 = sum(
+            1 for lt in line_texts
+            if 1 <= len(re.sub(r"\s+", "", lt)) <= 2
+            and re.fullmatch(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+", re.sub(r"\s+", "", lt))
+        )
         short_ratio = short_1_2 / len(line_texts)
-        if short_ratio >= 0.50 and (digit_cnt / n) < 0.08:
+        if short_ratio >= 0.40 and (digit_cnt / n) < 0.08:
             return 0.22, f"老扫描脏文字层（单字碎行率 {short_ratio:.0%}，易错字漏数，请核对原页图像）"
     if vert_forms >= 3 and cjk_cnt >= 40:
         return 0.19, "老扫描脏文字层（含竖排残片与错识字符，请核对原页图像）"
@@ -254,7 +264,7 @@ def assess_page_text_anomaly(lines, raw_joined: str) -> tuple[float, str | None]
 
     normal_words = len(re.findall(r"[A-Za-z]{3,}", joined_lines))
     shattered_runs = len(re.findall(r"(?:(?<![A-Za-z])[a-z]\s+){4,}[a-z](?![A-Za-z])", joined_lines))
-    if shattered_runs >= 3 and normal_words < shattered_runs * 5:
+    if shattered_runs >= 3 and normal_words < shattered_runs * 5 and not math_heavy:
         return 0.16, "字体映射异常（英文单词逐字碎裂，请核对原页图像）"
 
     return 0.0, None
@@ -880,7 +890,16 @@ CAPTION_RE = re.compile(
 )
 HEAD_NUM_RE = re.compile(r"^\s*((?P<num>(\d+(\.\d+){0,3}|[IVX]{1,5}|[A-H](\.\d+){0,3}))[.)]?\s+|(?P<cn>第[一二三四五六七八九十百\d]+[章节部分])\s*|(?P<cnum>[一二三四五六七八九十]+、)\s*)(?P<title>\S.{0,120})$")
 UNNUM_HEAD_RE = re.compile(r"^\s*(abstract|introduction|related work|background|methods?|methodology|materials and methods|results?|discussion|conclusions?|acknowledge?ments?|references|bibliography|appendix|appendices|supplementary.*|experiments?|evaluation|limitations?|summary|keywords|data availability|author contributions|funding|conflicts? of interest|competing interests|摘要|关键词|引言|前言|结论|讨论|参考文献|致谢|附录)\b[\s.:：]*$", re.I)
-REF_HEAD_RE = re.compile(r"^\s*((\d+|[IVX]+)\.?\s*)?(references|bibliography|literature cited|works cited|参考文献)\s*$", re.I)
+REF_HEAD_RE = re.compile(
+    r"^\s*((\d+|[IVX]+)\.?\s*)?(references(?:\s+and\s+notes)?|bibliography|literature cited|works cited|"
+    r"参考文献(?:与注释)?|注释与参考文献|引用文献|主要参考文献)\s*[:：]?\s*$",
+    re.I,
+)
+# Heading glued onto the first entry in one text block, e.g. "参考文献 [1] 庞云璇.谈…" or "参考文献曹希广、邓敏，2022：…"
+REF_GLUED_RE = re.compile(
+    r"^\s*(?:参考文献|References)\s*[:：]?\s*(?:\[1\]|1\s*[.、)]|[A-Z][a-z]+,\s|[\u4e00-\u9fff]{2,4}[、，,])",
+    re.I,
+)
 EQNUM_RE = re.compile(r"\((\d+(\.\d+)?[a-z]?|[A-Z]\.?\d+)\)\s*$")
 MATHCHAR_RE = re.compile(r"[=+−\-×·∑∏∫√∂∇≈≠≤≥∞±→←⇒∈∉⊂⊆∪∩∀∃αβγδεζηθικλμνξπρστυφχψωΓΔΘΛΞΠΣΦΨΩ^_{}|‖⟨⟩]")
 
@@ -1014,6 +1033,10 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             typ, level = "heading", 1
             in_refs = True
             after_refs = True
+        elif REF_GLUED_RE.match(t) and len(t) > 15:
+            typ = "reference"
+            in_refs = True
+            after_refs = True
         elif CAPTION_RE.match(t) and (
             bold or lines[0]["bold"]
             or not size_ok
@@ -1121,7 +1144,7 @@ def mark_figure_regions(blocks, body_size):
 def split_references(blocks):
     """Split reference-list blocks into single entries without over-splitting wrapped lines."""
     explicit_pat = re.compile(
-        r"^\s*(\[\d{1,4}\]|\d{1,3}[.)]\s+|\[[A-Za-z][A-Za-z+\-]*\d{2,4}[a-z]?\]|[A-Z]\d{1,3}[.)]\s+)"
+        r"^\s*([\[［]\s*\d{1,4}\s*[\]］]|\d{1,3}[.)、]\s*(?=\S)|\[[A-Za-z][A-Za-z+\-]*\d{2,4}[a-z]?\]|[A-Z]\d{1,3}[.)]\s+)"
     )
     out = []
     for b in blocks:
@@ -1156,6 +1179,37 @@ def split_references(blocks):
                 e["text"] = join_lines(e["lines"])
                 e["rich"] = join_lines(e["lines"], rich=True)
                 e["bbox"] = bbox_union([l["bbox"] for l in e["lines"]])
+    # Second pass: in explicitly numbered bibliographies, wrapped continuation lines that ended up as separate
+    # reference blocks (narrow two-column layouts) are glued back onto the preceding numbered entry.
+    ref_entries = [e for e in out if e.get("type") == "reference"]
+    explicit_total = sum(1 for e in ref_entries if explicit_pat.match((e.get("text") or "").strip()))
+    if explicit_total >= 2:
+        merged = []
+        for e in out:
+            txt = (e.get("text") or "").strip()
+            if e.get("type") == "reference" and REF_HEAD_RE.match(txt):
+                e["type"], e["level"] = "heading", 1
+                merged.append(e)
+                continue
+            prev = merged[-1] if merged else None
+            if (
+                e.get("type") == "reference" and prev is not None and prev.get("type") == "reference"
+                and not explicit_pat.match(txt) and prev.get("page") == e.get("page")
+                and explicit_pat.match((prev.get("text") or "").strip() if not prev.get("_merged") else prev["_head"])
+            ):
+                if not prev.get("_merged"):
+                    prev["_merged"] = True
+                    prev["_head"] = (prev.get("text") or "").strip()
+                prev["lines"] = list(prev.get("lines") or []) + list(e.get("lines") or [])
+                prev["text"] = join_lines(prev["lines"])
+                prev["rich"] = join_lines(prev["lines"], rich=True)
+                prev["bbox"] = bbox_union([l["bbox"] for l in prev["lines"]])
+                continue
+            merged.append(e)
+        for e in merged:
+            e.pop("_merged", None)
+            e.pop("_head", None)
+        out = merged
     return out
 
 
