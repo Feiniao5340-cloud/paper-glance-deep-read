@@ -952,7 +952,7 @@ HEAD_NUM_RE = re.compile(r"^\s*((?P<num>(\d+(\.\d+){0,3}|[IVX]{1,5}|[A-H](\.\d+)
 UNNUM_HEAD_RE = re.compile(r"^\s*(abstract|introduction|related work|background|methods?|methodology|materials and methods|results?|discussion|conclusions?|acknowledge?ments?|references|bibliography|appendix|appendices|supplementary.*|experiments?|evaluation|limitations?|summary|keywords|data availability|author contributions|funding|conflicts? of interest|competing interests|摘要|关键词|引言|前言|结论|讨论|参考文献|致谢|附录)\b[\s.:：]*$", re.I)
 REF_HEAD_RE = re.compile(
     r"^\s*((\d+|[IVX]+)\.?\s*)?(references(?:\s+and\s+notes)?|bibliography|literature cited|works cited|"
-    r"参考文献(?:与注释)?|注释与参考文献|引用文献|主要参考文献)\s*[:：]?\s*$",
+    r"参考文献(?:与注释)?|注释与参考文献|引用文献|主要参考文献)\s*(?:[:：]|\s*[/—–\-|]\s*[^\n]{1,40})?\s*$",
     re.I,
 )
 # Heading glued onto the first entry in one text block, e.g. "参考文献 [1] 庞云璇.谈…" or "参考文献曹希广、邓敏，2022：…"
@@ -1103,6 +1103,15 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             or re.match(r"^\s*(?:图版|图|表|算法)", t)
             or re.match(r"^\s*(?:extended\s+data|supplementary|fig\.?|figure|table|tab\.?)[^.\n]{0,20}[:|：—–]", t, re.I)
             or (size < body_size * 0.96 and len(t) > 12)
+            or (
+                len(lines) <= 3 and len(t) <= 260
+                and re.match(r"^\s*(?:extended\s+data\s+|supplementary\s+|supp\.?\s*)?(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s*\.\s*(?![a-z])", t, re.I)
+                and not re.match(
+                    r"^\s*(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s+(?:shows?|illustrates?|compares?|presents?|demonstrates?|indicates?|summarizes?|reports?|lists?|displays?|depicts?|plots?|gives?|is|are|was|were|can|will|has|have)\b",
+                    t,
+                    re.I,
+                )
+            )
         ):
             typ = "caption"
         elif b is title_block:
@@ -1112,6 +1121,13 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             typ = "abstract"
             if len(t) < 15:
                 typ, level = "heading", 1
+        elif (
+            len(lines) <= 2 and len(t) <= 110
+            and ("=" in t or re.search(r"[≈≤≥≠∑∏∫∂∇√]", t))
+            and (EQNUM_RE.search(t) or re.match(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*=|[-+−]\s*[A-Za-z_])", t))
+            and not re.match(r"^\s*(?:\d+(?:\.\d+)*|[IVX]+)\s+[A-Z]", t)
+        ):
+            typ = "equation"
         elif (len(t) < 120 and len(lines) <= 3 and not t.endswith((",", ";")) and re.search(r"[A-Za-z]{3,}|[\u3400-\u9fff]{2,}", t) and
               ((bold and (HEAD_NUM_RE.match(t) or UNNUM_HEAD_RE.match(t) or size >= body_size * 1.05)) or
                (size_ok and size >= body_size * 1.15 and (HEAD_NUM_RE.match(t) or UNNUM_HEAD_RE.match(t) or len(t) < 70)) or

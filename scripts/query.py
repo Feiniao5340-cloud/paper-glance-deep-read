@@ -274,18 +274,30 @@ def main():
         q_raw = a.table.strip()
         q_low = q_raw.lower()
         q_num = _norm_table_num(q_raw)
-        matched_tables = []
-        for t in d.get("tables", []):
-            tid_low = (t.get("id") or "").lower()
-            cap = (t.get("caption") or "").strip()
-            lbl = (t.get("label") or "").strip()
-            if (
-                tid_low == q_low
-                or cap.lower().startswith(q_low)
-                or lbl.lower() == q_low
-                or (q_num and q_num in {_norm_table_num(t.get("id") or ""), _norm_table_num(lbl), _norm_table_num(cap)})
-            ):
-                matched_tables.append(t)
+        tables_all = d.get("tables", [])
+        # Tier 1: exact ID match (for T1/T2/TS1) or exact caption/label prefix match (avoids double hits when IDs differ)
+        exact_id = [t for t in tables_all if (t.get("id") or "").lower() == q_low]
+        exact_cap = [
+            t for t in tables_all
+            if (t.get("label") or "").strip().lower() == q_low
+            or (t.get("caption") or "").strip().lower().startswith(q_low)
+        ]
+        if re.fullmatch(r"t[es]?\d+(?:[.\-]\d+)*[a-z]?", q_low) and exact_id:
+            matched_tables = exact_id
+        elif exact_cap:
+            matched_tables = exact_cap
+        elif exact_id:
+            matched_tables = exact_id
+        else:
+            # Tier 2: cross-format fallback (T3 <-> Table III <-> Table 3 <-> 表3)
+            matched_tables = [
+                t for t in tables_all
+                if q_num and q_num in {
+                    _norm_table_num(t.get("id") or ""),
+                    _norm_table_num(t.get("label") or ""),
+                    _norm_table_num(t.get("caption") or ""),
+                }
+            ]
         if matched_tables:
             for t in matched_tables:
                 print(f"{t['id']} page {t['page']} bbox {t['bbox']} {t['n_rows']}x{t['n_cols']} method={t.get('method')}")
@@ -329,8 +341,9 @@ def main():
     if a.figures:
         for f in d.get("figures", []):
             img = f"  img={f['fallback_image']}" if f.get("fallback_image") else ""
+            pos = f" [{f['layout_pos']}]" if f.get("layout_pos") else ""
             cap = (f.get("caption") or "")[:240]
-            print(f"{f['id']} p{f['page']} [{f.get('caption_block')}]{img} | {cap}")
+            print(f"{f['id']} p{f['page']}{pos} [{f.get('caption_block')}]{img} | {cap}")
         return
     if a.tables:
         for t in d.get("tables", []):

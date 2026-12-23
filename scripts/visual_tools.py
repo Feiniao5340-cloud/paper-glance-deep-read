@@ -803,7 +803,7 @@ def _detect_equation_bands_from_lines(W, H, lines, anchors, draw_boxes=None, mar
     at page top/bottom or in dual-column journals are not truncated by adjacent-column prose.
     """
     y_min, y_max = H * 0.028, H * 0.972
-    eff_margin = max(float(margin or 14.0), 14.0)
+    eff_margin = min(max(float(margin or 8.0), 4.0), 12.0)
     content_xs = []
     for ln in lines:
         if ln["x1"] - ln["x0"] > 20:
@@ -812,7 +812,45 @@ def _detect_equation_bands_from_lines(W, H, lines, anchors, draw_boxes=None, mar
     cx1 = min(W - 4.0, max(content_xs) + 12.0) if content_xs else W * 0.95
 
     if not anchors:
-        return [{"eqs": [], "bbox": [cx0, y_min, cx1, y_max], "fallback_body": True}]
+        # Try 1: single-column left-aligned numbered display equation (e.g., "y = h - 3t (1)")
+        inline_eq_re = re.compile(r"^(?=.*[=≈≤≥≠∑∏∫∂∇√])[^\n]{3,78}\s+[(（](\d{1,3}(?:[.\-]\d{1,2})?)[)）]\s*$")
+        for ln in lines:
+            m_in = inline_eq_re.match(ln["text"])
+            if m_in and ln["cjk"] < 6 and _is_valid_eq_tag(m_in.group(1)):
+                anchors.append((m_in.group(1), ln["y0"], ln["y1"], ln["x0"], ln["x1"]))
+        # Try 2: unnumbered display equations (e.g., Attention p.6 PE(pos, 2i) = sin(...))
+        if not anchors:
+            unnum_bands = []
+            math_op_re = re.compile(r"[=≈≤≥≠∑∏∫∂∇√]")
+            for ln in lines:
+                txt = ln["text"]
+                lw = ln["x1"] - ln["x0"]
+                if not math_op_re.search(txt) or len(txt) > 95 or ln["cjk"] >= 6 or lw > W * 0.72:
+                    continue
+                if re.match(r"^(?:Table|Fig|Figure|Tab\.|图|表)\b", txt, re.I):
+                    continue
+                # Exclude normal prose sentences mentioning a parameter like "where x = 5 and we..."
+                en_words = re.findall(r"\b[a-z]{3,}\b", txt)
+                if len(en_words) >= 6:
+                    continue
+                unnum_bands.append({
+                    "eqs": ["unnumbered"],
+                    "bbox": [max(4.0, ln["x0"] - 18.0), max(y_min, ln["y0"] - eff_margin),
+                             min(W - 4.0, ln["x1"] + 18.0), min(y_max, ln["y1"] + eff_margin)],
+                    "fallback_body": False,
+                })
+            if unnum_bands:
+                merged_u = []
+                for b in sorted(unnum_bands, key=lambda x: x["bbox"][1]):
+                    if merged_u and b["bbox"][1] <= merged_u[-1]["bbox"][3] + 16.0:
+                        pb = merged_u[-1]["bbox"]
+                        pb[0] = min(pb[0], b["bbox"][0])
+                        pb[2] = max(pb[2], b["bbox"][2])
+                        pb[3] = max(pb[3], b["bbox"][3])
+                    else:
+                        merged_u.append(b)
+                return merged_u
+            return [{"eqs": [], "bbox": [cx0, y_min, cx1, y_max], "fallback_body": True}]
 
     anchors.sort(key=lambda a: (0 if a[4] <= W * 0.55 else 1, a[1]))
     anchor_ys = [(a[1], a[2], a[3], a[4]) for a in anchors]
@@ -907,9 +945,12 @@ def _detect_equation_bands_from_lines(W, H, lines, anchors, draw_boxes=None, mar
         by0 = max(y_min, min(ys) - eff_margin)
         by1 = min(y_max, max(ys) + eff_margin)
         if above:
-            by0 = max(max(above) - 2.0, by0)
+            by0 = max(max(above) + 1.5, by0)
         if below:
-            by1 = min(min(below) + 2.0, by1)
+            by1 = min(min(below) - 1.5, by1)
+        if by1 <= by0 + 6.0:
+            by0 = max(y_min, min(ys) - 4.0)
+            by1 = min(y_max, max(ys) + 4.0)
         if by1 - by0 > H * 0.72:
             by0 = max(y_min, ay0 - 180.0)
             by1 = min(y_max, ay1 + 180.0)
@@ -1163,10 +1204,15 @@ def _extract_equation_strips_poppler_pil(pdf_path, chosen, out_dir, dpi, max_per
             dst = out_dir / f"eq-strip-{idx:02d}.png"
             canvas.save(dst, format="PNG")
             info = validate_image(dst)
-            strips.append({
+            fb_used = any(b.get("fallback_body") for b in grp)
+            st_entry = {
                 "strip": idx, "pages": strip_pages, "equations": strip_eqs,
-                "band_count": len(grp), "path": dst.as_posix(), "file": dst.name, **info,
-            })
+                "band_count": len(grp), "fallback_body": fb_used,
+                "path": dst.as_posix(), "file": dst.name, **info,
+            }
+            if fb_used:
+                st_entry["fallback_note"] = "no equation anchor detected; fell back to full-page body crop"
+            strips.append(st_entry)
 
     res = {
         "status": "ok", "command": "eq-crop", "backend": "poppler_pillow_strip",
@@ -1467,10 +1513,15 @@ def _extract_equation_strips_poppler_stdlib(pdf_path, chosen, out_dir, dpi, max_
             dst = out_dir / f"eq-strip-{idx:02d}.png"
             _write_rgb_png_stdlib(dst, strip_w, strip_h, canvas)
             info = validate_image(dst)
-            strips.append({
+            fb_used = any(b.get("fallback_body") for b in grp)
+            st_entry = {
                 "strip": idx, "pages": strip_pages, "equations": strip_eqs,
-                "band_count": len(grp), "path": dst.as_posix(), "file": dst.name, **info,
-            })
+                "band_count": len(grp), "fallback_body": fb_used,
+                "path": dst.as_posix(), "file": dst.name, **info,
+            }
+            if fb_used:
+                st_entry["fallback_note"] = "no equation anchor detected; fell back to full-page body crop"
+            strips.append(st_entry)
 
     res = {
         "status": "ok", "command": "eq-crop", "backend": "poppler_stdlib_strip",
@@ -1594,15 +1645,20 @@ def extract_equation_strips(pdf_path, pages_spec, out_dir, dpi=260, max_per_stri
                 pix = out_page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), alpha=False)
                 pix.save(str(dst))
                 info = validate_image(dst)
-                strips.append({
+                fb_used = any(b.get("fallback_body") for b in grp)
+                st_entry = {
                     "strip": idx,
                     "pages": strip_pages,
                     "equations": strip_eqs,
                     "band_count": len(grp),
+                    "fallback_body": fb_used,
                     "path": dst.as_posix(),
                     "file": dst.name,
                     **info,
-                })
+                }
+                if fb_used:
+                    st_entry["fallback_note"] = "no equation anchor detected; fell back to full-page body crop"
+                strips.append(st_entry)
             finally:
                 out_doc.close()
 
@@ -2170,7 +2226,7 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
         tbbox = tbl.get("bbox")
         has_box = isinstance(tbbox, (list, tuple)) and len(tbbox) == 4 and (float(tbbox[3]) - float(tbbox[1])) > 12
 
-        use_full_pg = is_graphic or (not has_box) or (tbls_per_page[pno] >= 2) or ((float(tbbox[3]) - float(tbbox[1])) > H * 0.62)
+        use_full_pg = is_graphic or bool(tbl.get("fragment_merged")) or (not has_box) or (tbls_per_page[pno] >= 2) or ((float(tbbox[3]) - float(tbbox[1])) > H * 0.62)
         if use_full_pg:
             if pno in shared_tbl_page_cache:
                 rel_path, fname, info = shared_tbl_page_cache[pno]
