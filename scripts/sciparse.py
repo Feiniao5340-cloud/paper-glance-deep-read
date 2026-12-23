@@ -670,6 +670,66 @@ def norm_hf(t):
     return t
 
 
+def _merge_removed_lines(lines):
+    """Merge fragmented header/footer spans on the same horizontal row (e.g. '·','3','2','·' -> '·23·')."""
+    valid = [l for l in lines if (l.get("text") or "").strip() and isinstance(l.get("bbox"), (list, tuple)) and len(l["bbox"]) == 4]
+    if not valid:
+        return []
+    rows = []
+    for l in sorted(valid, key=lambda x: ((x["bbox"][1] + x["bbox"][3]) * 0.5, x["bbox"][0])):
+        ym = (l["bbox"][1] + l["bbox"][3]) * 0.5
+        if rows and abs(ym - rows[-1][0]) <= 4.0:
+            rows[-1][1].append(l)
+        else:
+            rows.append([ym, [l]])
+    out = []
+    frag_re = re.compile(r"^[\d·•\-—–./]+$")
+    bare_pno_re = re.compile(r"^\d{1,4}$")
+    for _, grp in rows:
+        grp.sort(key=lambda x: x["bbox"][0])
+        clusters = [[grp[0]]]
+        for item in grp[1:]:
+            prev = clusters[-1][-1]
+            t_cur = item["text"].strip()
+            t_prev = prev["text"].strip()
+            gap = item["bbox"][0] - prev["bbox"][2]
+            both_short_frag = (len(t_cur) <= 2 and bool(frag_re.match(t_cur))) and (len(t_prev) <= 2 and bool(frag_re.match(t_prev)))
+            # Keep standalone page numbers ('58') separate from running headers ('S. Alehagen et al.')
+            sep_page_and_hdr = (
+                (bool(bare_pno_re.match(t_prev)) and len(t_cur) >= 4 and not frag_re.match(t_cur))
+                or (bool(bare_pno_re.match(t_cur)) and len(t_prev) >= 4 and not frag_re.match(t_prev))
+            )
+            if both_short_frag and gap <= 12.0:
+                clusters[-1].append(item)
+            elif (not sep_page_and_hdr) and gap <= 4.0:
+                clusters[-1].append(item)
+            else:
+                clusters.append([item])
+        for cl in clusters:
+            parts = []
+            for idx, item in enumerate(cl):
+                txt = item["text"].strip()
+                if not txt:
+                    continue
+                if parts:
+                    prev_item = cl[idx - 1]
+                    prev_txt = parts[-1]
+                    gap = item["bbox"][0] - prev_item["bbox"][2]
+                    short_frag = (len(txt) <= 2 and bool(frag_re.match(txt))) or (
+                        len(prev_txt) <= 2 and bool(frag_re.match(prev_txt))
+                    )
+                    if gap <= 2.5 or short_frag:
+                        parts[-1] = prev_txt + txt
+                    else:
+                        parts.append(txt)
+                else:
+                    parts.append(txt)
+            merged = " ".join(parts).strip()
+            if merged:
+                out.append(merged[:80])
+    return out
+
+
 def detect_running(pages):
     """Mark header/footer/page-number/margin lines. Returns stats."""
     n = len(pages)
@@ -1621,7 +1681,7 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
         page_info.append({"page": p["page"], "width": round(W, 1), "height": round(H, 1), "source": p["source"],
                           "columns": len(gutters) + 1, "gutters": [[round(a, 1), round(b, 1)] for a, b in gutters],
                           "removed": {k: v for k, v in roles.items()},
-                          "removed_text": [l["text"].strip()[:80] for l in p["lines"] if l.get("role")][:6],
+                          "removed_text": _merge_removed_lines([l for l in p["lines"] if l.get("role")])[:8],
                           **page_quality.get(p["page"], {})})
     first_page = pages[0]["page"] if pages else 1
     classify(all_blocks, pages_by_no, body_size, first_page)

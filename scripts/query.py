@@ -47,6 +47,43 @@ def toks(s: str):
     return out
 
 
+_ROMAN_VAL = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+_CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+             "壹": 1, "贰": 2, "叁": 3, "肆": 4, "伍": 5, "陆": 6, "柒": 7, "捌": 8, "玖": 9}
+
+
+def _norm_table_num(s: str) -> str:
+    """Normalize 'T3', 'Table III', 'Table 3', '表3', '表三', 'III' -> '3' for cross-format table lookup."""
+    t = (s or "").strip()
+    m = re.match(
+        r"^(?:extended\s+data\s+|supplementary\s+|supp\.?\s*)?"
+        r"(?:table|tab\.?|表|t)\s*"
+        r"([A-Za-z]?\d+(?:[.\-]\d+)*[A-Za-z]?|(?-i:X{0,2}(?:IX|IV|V?I{1,3})|X{1,2}V?)(?![A-Za-z\d])|[一二三四五六七八九十零〇壹贰叁肆伍陆柒捌玖拾]{1,3})",
+        t,
+        re.I,
+    )
+    raw = m.group(1).strip() if m else t
+    if re.fullmatch(r"[IVXLC]+", raw):
+        tot, prev = 0, 0
+        for ch in reversed(raw):
+            v = _ROMAN_VAL.get(ch, 0)
+            tot = tot - v if v < prev else tot + v
+            prev = v
+        if 1 <= tot <= 100:
+            return str(tot)
+    if re.fullmatch(r"[一二三四五六七八九十零〇壹贰叁肆伍陆柒捌玖拾]{1,3}", raw):
+        if raw in ("十", "拾"):
+            return "10"
+        if len(raw) == 1 and raw in _CN_DIGIT:
+            return str(_CN_DIGIT[raw])
+        if "十" in raw or "拾" in raw:
+            parts = re.split(r"[十拾]", raw, maxsplit=1)
+            tens = _CN_DIGIT.get(parts[0], 1) if parts[0] else 1
+            ones = _CN_DIGIT.get(parts[1], 0) if len(parts) > 1 and parts[1] else 0
+            return str(tens * 10 + ones)
+    return raw.upper()
+
+
 def norm_quote(s: str) -> str:
     s = (s or "").lower()
     s = re.sub(r"[\s\u3000]+", "", s)
@@ -234,13 +271,55 @@ def main():
                 print(show(b, a.width))
         return
     if a.table:
+        q_raw = a.table.strip()
+        q_low = q_raw.lower()
+        q_num = _norm_table_num(q_raw)
+        matched_tables = []
         for t in d.get("tables", []):
-            if t["id"].lower() == a.table.lower() or (t.get("caption") or "").lower().startswith(a.table.lower()):
+            tid_low = (t.get("id") or "").lower()
+            cap = (t.get("caption") or "").strip()
+            lbl = (t.get("label") or "").strip()
+            if (
+                tid_low == q_low
+                or cap.lower().startswith(q_low)
+                or lbl.lower() == q_low
+                or (q_num and q_num in {_norm_table_num(t.get("id") or ""), _norm_table_num(lbl), _norm_table_num(cap)})
+            ):
+                matched_tables.append(t)
+        if matched_tables:
+            for t in matched_tables:
                 print(f"{t['id']} page {t['page']} bbox {t['bbox']} {t['n_rows']}x{t['n_cols']} method={t.get('method')}")
                 print(f"caption: {t.get('caption')} [{t.get('caption_block')}]")
+                if t.get("fallback_image"):
+                    print(f"fallback_image: {t['fallback_image']}")
                 if t.get("rowspans"):
                     print(f"rowspans: {t['rowspans']}")
-                print(t["markdown"])
+                md = (t.get("markdown") or "").strip()
+                if int(t.get("n_rows") or 0) == 0 or not md:
+                    img_hint = t.get("fallback_image") or f"第 {t['page']} 页整页原图（可用 visual_tools.py render --pages {t['page']} 生成）"
+                    print(f"[VISUAL_REQUIRED] 该表未能恢复结构化单元格（如横排表/图像表），请直接查看原图：{img_hint}")
+                else:
+                    if t.get("needs_visual_verify") and t.get("fallback_image"):
+                        print(f"[VISUAL_VERIFY] 建议核对原图：{t['fallback_image']}（{t.get('verify_reason') or '精确数值核验'}）")
+                    print(md)
+            return
+        # Fallback: never exit silently — search parsed blocks for matching table caption/mentions and list available tables
+        print(f"TABLE '{q_raw}': NOT_FOUND in structured table index.")
+        cap_hits = []
+        for b in blocks:
+            btxt = (b.get("text") or "").strip()
+            if not btxt:
+                continue
+            if b.get("type") == "caption" and q_num and _norm_table_num(btxt) == q_num and re.match(r"^\s*(?:extended\s+data\s+|supplementary\s+)?(?:table|tab\.?|表)\b", btxt, re.I):
+                cap_hits.append(b)
+            elif q_low in btxt.lower() and re.search(r"(?:table|tab\.?|表)", btxt, re.I):
+                cap_hits.append(b)
+        if cap_hits:
+            print("POSSIBLE_MATCHES_IN_TEXT (inspect original page image with visual_tools.py render):")
+            for b in cap_hits[:5]:
+                print("  " + show(b, 260))
+        avail = [f"{t['id']}(p{t['page']}: {(t.get('caption') or '')[:40]})" for t in d.get("tables", [])]
+        print("AVAILABLE_TABLES:", ", ".join(avail) if avail else "(none)")
         return
     if a.outline:
         for o in d.get("outline", []):
@@ -255,7 +334,9 @@ def main():
         return
     if a.tables:
         for t in d.get("tables", []):
-            print(f"{t['id']} p{t['page']} {t['n_rows']}x{t['n_cols']} [{t.get('caption_block')}] {(t.get('caption') or '(no caption found)')[:200]}")
+            img = f" img={t['fallback_image']}" if t.get("fallback_image") else ""
+            vis = " [需看原图]" if (int(t.get("n_rows") or 0) == 0 or t.get("needs_visual_verify")) else ""
+            print(f"{t['id']} p{t['page']} {t['n_rows']}x{t['n_cols']}{vis} [{t.get('caption_block')}]{img} {(t.get('caption') or '(no caption found)')[:200]}")
         return
     if a.equations:
         for e in d.get("equations", []):
