@@ -39,7 +39,7 @@ from collections import Counter, defaultdict
 sys.dont_write_bytecode = True
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 
 # --------------------------------------------------------------------------------------
 # small helpers
@@ -143,6 +143,7 @@ def parse_pages_arg(spec, n):
 
 LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl",
              "\ufb05": "st", "\ufb06": "st", "\u00ad": "", "\u200b": "", "\ufeff": ""}
+_UNICODE_SPACES_RE = re.compile(r"[\u00a0\u2002-\u200a\u202f\u205f]")
 
 
 def clean_text(s):
@@ -150,7 +151,7 @@ def clean_text(s):
         return ""
     for k, v in LIGATURES.items():
         s = s.replace(k, v)
-    s = s.replace("\u00a0", " ")
+    s = _UNICODE_SPACES_RE.sub(" ", s)
     return s
 
 
@@ -277,7 +278,10 @@ def assess_page_text_anomaly(lines, raw_joined: str) -> tuple[float, str | None]
 # line = {text, rich, bbox, size, bold, italic, fonts:set, dir:(dx,dy), conf}
 # --------------------------------------------------------------------------------------
 
-MATH_FONT_RE = re.compile(r"(CMMI|CMSY|CMEX|MSAM|MSBM|Math|Symbol|STIX|Cambria Math|rsfs|eufm|LMMath|Mathematical)", re.I)
+MATH_FONT_RE = re.compile(
+    r"(CMMI|CMSY|CMEX|MSAM|MSBM|Math|Symbol|STIX(?:Math|Integrals|Size|Variants|NonUnicode)|Cambria Math|rsfs|eufm|LMMath|Mathematical)",
+    re.I,
+)
 
 
 def _span_rich(spans, base_size):
@@ -944,20 +948,26 @@ def merge_rows(lines, W):
 
 
 CAPTION_RE = re.compile(
-    r"^\s*(?P<kind>fig\.?|figure|table|tab\.|algorithm|scheme|chart|plate|supplementary\s+(?:figure|fig\.?|table)|extended\s+data\s+(?:fig\.?|figure|table))\s*(?P<num>[A-Z]?\s?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s*([:.：．|—–]|\s*$)"
+    r"^\s*(?P<kind>fig\.?|figure|table|tab\.|algorithm|scheme|chart|plate|supplementary\s+(?:figure|fig\.?|table)|extended\s+data\s+(?:fig\.?|figure|table))\s*(?P<num>[A-Z]?\s?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s*([:.：．|—–]|\s*$|\s+(?=[A-Z\u4e00-\u9fff(]))"
     r"|^\s*(?P<kind2>图版|图|表|算法)\s*(?P<num2>\d+(?:[.-]\d+)?|[一二三四五六七八九十百零〇壹贰叁肆伍陆柒捌玖拾]{1,4})(?=\s|$|[：:．.，,（(])",
     re.I,
 )
+_CAPTION_PROSE_CONT_RE = re.compile(
+    r"^\s*(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s+"
+    r"(?:shows?|illustrates?|compares?|presents?|demonstrates?|indicates?|summarizes?|reports?|lists?|displays?|depicts?|plots?|gives?|"
+    r"is|are|was|were|can|will|has|have|and|or|in|of|to|as|for|with|at|by|on|from|that|which)\b",
+    re.I,
+)
 HEAD_NUM_RE = re.compile(r"^\s*((?P<num>(\d+(\.\d+){0,3}|[IVX]{1,5}|[A-H](\.\d+){0,3}))[.)]?\s+|(?P<cn>第[一二三四五六七八九十百\d]+[章节部分])\s*|(?P<cnum>[一二三四五六七八九十]+、)\s*)(?P<title>\S.{0,120})$")
-UNNUM_HEAD_RE = re.compile(r"^\s*(abstract|introduction|related work|background|methods?|methodology|materials and methods|results?|discussion|conclusions?|acknowledge?ments?|references|bibliography|appendix|appendices|supplementary.*|experiments?|evaluation|limitations?|summary|keywords|data availability|author contributions|funding|conflicts? of interest|competing interests|摘要|关键词|引言|前言|结论|讨论|参考文献|致谢|附录)\b[\s.:：]*$", re.I)
+UNNUM_HEAD_RE = re.compile(r"^\s*[■▪●◆•□▫❖▸►▶\u25a0-\u25ff]*\s*(a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|abstract|introduction|related work|background|methods?|methodology|materials and methods|results?|discussion|conclusions?|acknowledge?ments?|references|bibliography|appendix|appendices|supplementary.*|experiments?|evaluation|limitations?|summary|keywords|data availability|author contributions|funding|conflicts? of interest|competing interests|摘要|关键词|引言|前言|结论|讨论|参考文献|致谢|附录)\b[\s.:：]*$", re.I)
 REF_HEAD_RE = re.compile(
-    r"^\s*((\d+|[IVX]+)\.?\s*)?(references(?:\s+and\s+notes)?|bibliography|literature cited|works cited|"
+    r"^\s*[■▪●◆•□▫❖▸►▶\u25a0-\u25ff]*\s*((\d+|[IVX]+)\.?\s*)?(references(?:\s+and\s+notes)?|bibliography|literature cited|works cited|"
     r"参考文献(?:与注释)?|注释与参考文献|引用文献|主要参考文献)\s*(?:[:：]|\s*[/—–\-|]\s*[^\n]{1,40})?\s*$",
     re.I,
 )
-# Heading glued onto the first entry in one text block, e.g. "参考文献 [1] 庞云璇.谈…" or "参考文献曹希广、邓敏，2022：…"
+# Heading glued onto the first entry in one text block, e.g. "参考文献 [1] 庞云璇.谈…" or "■REFERENCES (1) ..."
 REF_GLUED_RE = re.compile(
-    r"^\s*(?:参考文献|References)\s*[:：]?\s*(?:\[1\]|1\s*[.、)]|[A-Z][a-z]+,\s|[\u4e00-\u9fff]{2,4}[、，,])",
+    r"^\s*[■▪●◆•□▫❖▸►▶\u25a0-\u25ff]*\s*(?:参考文献|References)\s*[:：]?\s*(?:\[1\]|\(1\)|1\s*[.、)]|[A-Z][a-z]+,\s|[\u4e00-\u9fff]{2,4}[、，,])",
     re.I,
 )
 EQNUM_RE = re.compile(r"\((\d+(\.\d+)?[a-z]?|[A-Z]\.?\d+)\)\s*$")
@@ -985,11 +995,14 @@ def is_mathy(line):
     t = line["text"].strip()
     if not t:
         return False
-    if line.get("math", 0) > 0.35:
-        return True
     letters = sum(c.isalpha() for c in t)
     mc = len(MATHCHAR_RE.findall(t))
     words = re.findall(r"[A-Za-z]{4,}", t)
+    # Normal English/CJK prose sentences are never equations even if set in a text+math font like STIX-Regular
+    if len(words) >= 4 and mc / max(1, len(t)) <= 0.08:
+        return False
+    if line.get("math", 0) > 0.35:
+        return True
     return mc >= 2 and len(words) <= 3 and mc / max(1, len(t)) > 0.08 and letters / max(1, len(t)) < 0.7
 
 
@@ -1064,14 +1077,62 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
     after_refs = False
     title_done = False
     title_block = None
-    fp = [b for b in blocks if b["page"] == first_page_no and b["bbox"][1] < pages_by_no[first_page_no]["height"] * 0.5
-          and 6 <= len(b["text"].strip()) < 300 and not b.get("in_figure") and not b.get("in_table")]
+    # Detect Elsevier / publisher journal masthead zone on page 1 ("Contents lists available at ScienceDirect" ... "journal homepage:")
+    masthead_y_max = 0.0
+    for b in blocks:
+        if b["page"] != first_page_no:
+            continue
+        bt = (b["text"] or "").strip()
+        if re.search(r"(?:journal\s+homepage\s*:|contents\s+lists\s+available\s+at\s+sciencedirect)", bt, re.I):
+            masthead_y_max = max(masthead_y_max, float(b["bbox"][3]))
+    _ARTICLE_TYPE_RE = re.compile(
+        r"^(?:full\s+length\s+article|original\s+(?:research\s+)?article|research\s+(?:article|paper)|"
+        r"review\s+article|short\s+communication|article|review|letter|correspondence|editorial|perspective|communication)$",
+        re.I,
+    )
+    fp = [
+        b for b in blocks
+        if b["page"] == first_page_no and b["bbox"][1] < pages_by_no[first_page_no]["height"] * 0.5
+        and 6 <= len(b["text"].strip()) < 300 and not b.get("in_figure") and not b.get("in_table")
+        and (masthead_y_max <= 0 or b["bbox"][1] >= masthead_y_max - 2.0)
+        and not _ARTICLE_TYPE_RE.match(b["text"].strip())
+    ]
+    if not fp:
+        fp = [b for b in blocks if b["page"] == first_page_no and b["bbox"][1] < pages_by_no[first_page_no]["height"] * 0.5
+              and 6 <= len(b["text"].strip()) < 300 and not b.get("in_figure") and not b.get("in_table")]
     if fp:
         def bsize(b):
             return Counter(round(l["size"], 1) for l in b["lines"]).most_common(1)[0][0]
         cand = max(fp, key=bsize)
         if bsize(cand) >= body_size * 1.2:
             title_block = cand
+            # Merge immediate continuation lines of a multi-line title split into separate blocks (e.g. Elsevier Fuel/CES)
+            ti = blocks.index(title_block)
+            tsize = bsize(title_block)
+            to_drop = []
+            for nxt_i in range(ti + 1, min(len(blocks), ti + 4)):
+                nb = blocks[nxt_i]
+                if nb["page"] != first_page_no or nb.get("in_table") or nb.get("in_figure"):
+                    break
+                nsize = bsize(nb)
+                vgap = float(nb["bbox"][1]) - float(title_block["bbox"][3])
+                ntxt = (nb["text"] or "").strip()
+                if (
+                    abs(nsize - tsize) <= max(1.0, 0.12 * tsize)
+                    and -tsize * 0.6 <= vgap <= tsize * 1.35
+                    and len(ntxt) >= 3 and len(title_block["text"]) + len(ntxt) < 320
+                    and not re.search(r"@|https?://|doi\s*:|received\s*:|^\s*(?:abstract|a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|keywords)\b", ntxt, re.I)
+                    and not re.search(r"[A-Z][a-z]+\s+[A-Z][a-z]+\s*[a-f\d,*†‡]+,", ntxt)
+                ):
+                    title_block["lines"].extend(nb["lines"])
+                    title_block["text"] = join_lines(title_block["lines"])
+                    title_block["rich"] = join_lines(title_block["lines"], rich=True)
+                    title_block["bbox"] = bbox_union([l["bbox"] for l in title_block["lines"]])
+                    to_drop.append(nxt_i)
+                else:
+                    break
+            for di in reversed(to_drop):
+                blocks.pop(di)
     for bi, b in enumerate(blocks):
         lines = b["lines"]
         text = b["text"]
@@ -1097,7 +1158,7 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             typ = "reference"
             in_refs = True
             after_refs = True
-        elif CAPTION_RE.match(t) and (
+        elif CAPTION_RE.match(t) and not _CAPTION_PROSE_CONT_RE.match(t) and (
             bold or lines[0]["bold"]
             or not size_ok
             or re.match(r"^\s*(?:图版|图|表|算法)", t)
@@ -1106,20 +1167,15 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             or (
                 len(lines) <= 3 and len(t) <= 260
                 and re.match(r"^\s*(?:extended\s+data\s+|supplementary\s+|supp\.?\s*)?(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s*\.\s*(?![a-z])", t, re.I)
-                and not re.match(
-                    r"^\s*(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s+(?:shows?|illustrates?|compares?|presents?|demonstrates?|indicates?|summarizes?|reports?|lists?|displays?|depicts?|plots?|gives?|is|are|was|were|can|will|has|have)\b",
-                    t,
-                    re.I,
-                )
             )
         ):
             typ = "caption"
         elif b is title_block:
             typ = "title"
             title_done = True
-        elif re.match(r"^\s*(abstract|摘\s*要)\b", t, re.I) and not in_refs:
+        elif re.match(r"^\s*(?:a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|abstract|摘\s*要)\b", t, re.I) and not in_refs:
             typ = "abstract"
-            if len(t) < 15:
+            if len(re.sub(r"\s+", "", t)) < 15:
                 typ, level = "heading", 1
         elif (
             len(lines) <= 2 and len(t) <= 110
@@ -1170,8 +1226,9 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
     for b in blocks:
         if b["type"] == "heading" and not b.get("level"):
             b["level"] = min(3, hs.index(round(b["size"], 1)) + 1) if hs else 1
-    # authors / affiliations: blocks on first page between title and abstract/intro
+    # journal masthead (above title) & authors / affiliations (between title and abstract/intro) on first page
     seen_title = False
+    has_p1_title = any(b["page"] == first_page_no and b["type"] == "title" for b in blocks)
     for b in blocks:
         if b["page"] != first_page_no:
             break
@@ -1181,9 +1238,9 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
         if b["type"] == "abstract" or (b["type"] == "heading" and (UNNUM_HEAD_RE.match(b["text"]) or
                                                                    re.match(r"^\s*(1|I)\.?\s+[A-Z]", b["text"]))):
             break
-        if seen_title and b["type"] in ("paragraph", "footnote", "list_item", "equation", "heading"):
+        if (seen_title or has_p1_title) and b["type"] in ("paragraph", "footnote", "list_item", "equation", "heading"):
             b.pop("level", None)
-            b["type"] = "front_matter"  # authors, affiliations, emails, dates
+            b["type"] = "front_matter"  # masthead / authors, affiliations, emails, dates
 
 
 def mark_figure_regions(blocks, body_size):
@@ -1220,7 +1277,7 @@ def mark_figure_regions(blocks, body_size):
 def split_references(blocks):
     """Split reference-list blocks into single entries without over-splitting wrapped lines."""
     explicit_pat = re.compile(
-        r"^\s*([\[［]\s*\d{1,4}\s*[\]］]|\d{1,3}[.)、]\s*(?=\S)|\[[A-Za-z][A-Za-z+\-]*\d{2,4}[a-z]?\]|[A-Z]\d{1,3}[.)]\s+)"
+        r"^\s*([\[［(（]\s*\d{1,4}\s*[\]］)）]|\d{1,3}[.)、]\s*(?=\S)|\[[A-Za-z][A-Za-z+\-]*\d{2,4}[a-z]?\]|[A-Z]\d{1,3}[.)]\s+)"
     )
     out = []
     for b in blocks:
@@ -1356,9 +1413,76 @@ def split_line_by_gaps(page_lines_raw):
     return page_lines_raw
 
 
-def detect_tables_pymupdf(path, page_nos, password=None):
-    """Use PyMuPDF find_tables (ruled + text strategies). Returns {page: [table]}."""
+def _is_non_data_layout_grid(pno: int, rows: list[list[str]]) -> bool:
+    """Filter publisher front-matter layout boxes (Elsevier ARTICLE INFO | ABSTRACT) and numbered display-equation grids before marking in_table."""
+    if not rows:
+        return True
+    if pno == 1:
+        top_txt = " ".join(str(c or "") for r in rows[:3] for c in r)
+        if re.search(r"A\s*R\s*T\s*I\s*C\s*L\s*E\s+I\s*N\s*F\s*O|A\s*B\s*S\s*T\s*R\s*A\s*C\s*T", top_txt, re.I):
+            return True
+    # Pure display-equation list misdetected as a 2-col table (col 2 is mostly "(1)", "(2)", "(3)"...)
+    n_cols = max((len(r) for r in rows), default=0)
+    if n_cols == 2 and len(rows) >= 3:
+        c2 = [str(r[1] or "").strip() for r in rows if len(r) > 1 and str(r[1] or "").strip()]
+        if len(c2) >= 2 and sum(1 for x in c2 if re.fullmatch(r"\(\d+[a-z]?\)", x)) >= max(2, int(len(c2) * 0.7)):
+            return True
+    return False
+
+
+def _detect_tables_pdfplumber(path, page_nos, password=None):
+    """Fallback ruled-table detector using pdfplumber when PyMuPDF find_tables is unavailable."""
     res = defaultdict(list)
+    try:
+        import pdfplumber  # type: ignore
+    except Exception:
+        return res, False
+    try:
+        with pdfplumber.open(path, password=password or "") as pdf:
+            for pno in page_nos:
+                if pno - 1 >= len(pdf.pages):
+                    continue
+                pg = pdf.pages[pno - 1]
+                try:
+                    ft = pg.find_tables()
+                except Exception:
+                    continue
+                for tb in ft:
+                    try:
+                        data = tb.extract()
+                    except Exception:
+                        continue
+                    if not data or len(data) < 2 or max(len(r) for r in data) < 2:
+                        continue
+                    rows, rowspans = split_stacked_rows([[clean_text(c).strip() if c is not None else None for c in r] for r in data])
+                    clean_rows = [[c if c is not None else "" for c in r] for r in rows]
+                    if _is_non_data_layout_grid(pno, clean_rows):
+                        continue
+                    filled = sum(1 for r in clean_rows for c in r if c)
+                    total = sum(len(r) for r in clean_rows)
+                    if total == 0 or filled / total < 0.3:
+                        continue
+                    res[pno].append({
+                        "bbox": rnd(list(tb.bbox)),
+                        "rows": clean_rows,
+                        "merged_cells": sum(1 for r in rows for c in r if c is None),
+                        "rowspans": rowspans,
+                        "n_rows": len(clean_rows),
+                        "n_cols": max(len(r) for r in clean_rows),
+                        "method": "pdfplumber.find_tables(fallback)",
+                        "degraded_table_fallback": True,
+                        "header": None,
+                    })
+        return res, True
+    except Exception as e:
+        log("pdfplumber table fallback failed:", e)
+        return res, False
+
+
+def detect_tables_pymupdf(path, page_nos, password=None, warnings_out=None):
+    """Use PyMuPDF find_tables (ruled + text strategies) with non-silent diagnostics and pdfplumber fallback."""
+    res = defaultdict(list)
+    ft_err = None
     try:
         try:
             import pymupdf as fitz
@@ -1371,7 +1495,12 @@ def detect_tables_pymupdf(path, page_nos, password=None):
             page = doc[pno - 1]
             try:
                 tf = page.find_tables()
-            except Exception:
+            except Exception as exc:
+                ft_err = f"{type(exc).__name__}: {exc}"
+                log("find_tables failed:", ft_err)
+                # Stop hammering broken find_tables (e.g., missing PyYAML dependency) across every page
+                if isinstance(exc, (ImportError, ModuleNotFoundError)) or "No module named" in str(exc):
+                    break
                 continue
             for t in tf.tables:
                 try:
@@ -1381,8 +1510,11 @@ def detect_tables_pymupdf(path, page_nos, password=None):
                 if not data or len(data) < 2 or max(len(r) for r in data) < 2:
                     continue
                 rows, rowspans = split_stacked_rows([[clean_text(c).strip() if c is not None else None for c in r] for r in data])
-                filled = sum(1 for r in rows for c in r if c)
-                total = sum(len(r) for r in rows)
+                clean_rows = [[c if c is not None else "" for c in r] for r in rows]
+                if _is_non_data_layout_grid(pno, clean_rows):
+                    continue
+                filled = sum(1 for r in clean_rows for c in r if c)
+                total = sum(len(r) for r in clean_rows)
                 if total == 0 or filled / total < 0.3:
                     continue
                 hdr = None
@@ -1390,14 +1522,25 @@ def detect_tables_pymupdf(path, page_nos, password=None):
                     hdr = [clean_text(h or "") for h in t.header.names] if t.header and not t.header.external else None
                 except Exception:
                     pass
-                res[pno].append({"bbox": rnd(list(t.bbox)), "rows": [[c if c is not None else "" for c in r] for r in rows],
+                res[pno].append({"bbox": rnd(list(t.bbox)), "rows": clean_rows,
                                  "merged_cells": sum(1 for r in rows for c in r if c is None),
                                  "rowspans": rowspans,
-                                 "n_rows": len(rows), "n_cols": max(len(r) for r in rows), "method": "pymupdf.find_tables(lines)",
+                                 "n_rows": len(clean_rows), "n_cols": max(len(r) for r in clean_rows), "method": "pymupdf.find_tables(lines)",
                                  "header": hdr})
         doc.close()
     except Exception as e:
-        log("find_tables unavailable:", e)
+        ft_err = f"{type(e).__name__}: {e}"
+        log("find_tables unavailable:", ft_err)
+    if ft_err and not any(res.values()):
+        fb_res, fb_ok = _detect_tables_pdfplumber(path, page_nos, password)
+        if fb_ok:
+            res = fb_res
+            msg = f"pymupdf.find_tables degraded ({ft_err}); fell back to pdfplumber table detection (visual verify forced)"
+        else:
+            msg = f"pymupdf.find_tables degraded ({ft_err}); fell back to column-isolated text-alignment table detection (visual verify forced)"
+        log(msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
     return res
 
 
@@ -1663,7 +1806,10 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
     body_size = sz.most_common(1)[0][0] if sz else 10.0
 
     # ---- tables (ruled) first so their lines are not merged into paragraphs
-    tables_by_page = detect_tables_pymupdf(path, [p["page"] for p in pages if p["source"] != "ocr"], password) if meta.get("backend") == "pymupdf" else {}
+    tables_by_page = detect_tables_pymupdf(
+        path, [p["page"] for p in pages if p["source"] != "ocr"], password, warnings_out=warnings
+    ) if meta.get("backend") == "pymupdf" else {}
+    page_gutters = {}
 
     pages_by_no = {p["page"]: p for p in pages}
     all_blocks = []
@@ -1684,6 +1830,7 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
                 if inside(l["bbox"], fr, frac=0.8) and len(l["text"]) < 80:
                     l["in_figure"] = True
         gutters = find_gutters(p["lines"], W, H)
+        page_gutters[p["page"]] = gutters
         ordered = order_lines(p["lines"], gutters, W, H)
         blocks = group_blocks(p, ordered, body_size)
         for b in blocks:
@@ -1741,27 +1888,54 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
                 t["caption_block"] = c["id"]
                 t["label"] = cap_label(m)
                 continue
-        # text-based reconstruction: gather non-body lines right below/above the caption in the same column span
+        # text-based reconstruction: strictly respect page column gutters so right-col tables never swallow left-col prose
         p = pages_by_no[c["page"]]
+        W_pg = float(p["width"])
         cb = c["bbox"]
-        x0, x1 = cb[0] - 5, cb[2] + 5
-        # extend horizontally to column/page width if caption is narrow
+        pg_g = page_gutters.get(c["page"]) or []
+        col_x0, col_x1 = 0.0, W_pg
+        if pg_g:
+            g_bounds = [0.0] + [0.5 * (g[0] + g[1]) for g in pg_g] + [W_pg]
+            for gi in range(len(g_bounds) - 1):
+                gx0, gx1 = g_bounds[gi], g_bounds[gi + 1]
+                if cb[0] >= gx0 - 6.0 and cb[2] <= gx1 + 6.0:
+                    col_x0, col_x1 = gx0, gx1
+                    break
+        def _in_col_span(bb):
+            bw = max(1.0, float(bb[2]) - float(bb[0]))
+            ov = overlap_1d(float(bb[0]), float(bb[2]), col_x0, col_x1)
+            return (ov / bw) >= 0.65
         below = [b for b in all_blocks if b["page"] == c["page"] and b is not c and b["bbox"][1] >= cb[3] - 1
-                 and overlap_1d(b["bbox"][0], b["bbox"][2], x0 - 200, x1 + 200) > 0]
+                 and _in_col_span(b["bbox"])]
         above = [b for b in all_blocks if b["page"] == c["page"] and b is not c and b["bbox"][3] <= cb[1] + 1
-                 and overlap_1d(b["bbox"][0], b["bbox"][2], x0 - 200, x1 + 200) > 0]
+                 and _in_col_span(b["bbox"])]
         region = None
         # Table captions (表 1 / Table 1) sit ABOVE the table body in standard journals; check 'below' first so preceding prose isn't mistaken for table rows
         for cand, direction in ((below, "below"), (above, "above")):
             cand = sorted(cand, key=lambda b: (b["bbox"][1] if direction == "below" else -b["bbox"][3]))
             picked = []
             last_edge = cb[3] if direction == "below" else cb[1]
-            max_gap = 38 if direction == "below" else 26
+            max_gap = 42 if direction == "below" else 26
             for b in cand:
                 gap = (b["bbox"][1] - last_edge) if direction == "below" else (last_edge - b["bbox"][3])
                 if gap > max_gap:
                     break
-                if b["type"] in ("heading", "caption", "title") or (b["type"] == "paragraph" and len(b["text"]) > 250 and not b.get("in_table")):
+                b_txt = (b.get("text") or "").strip()
+                is_prose_para = (
+                    b["type"] == "paragraph"
+                    and not b.get("in_table")
+                    and (
+                        len(b_txt) > 220
+                        or (
+                            bool(picked)
+                            and len(re.findall(r"[A-Za-z]{4,}", b_txt)) >= 8
+                            and not re.search(r"\d", b_txt)
+                            and bool(re.search(r"[.;。；]\s*$", b_txt))
+                            and abs(float(b.get("size") or body_size) - body_size) <= 1.2
+                        )
+                    )
+                )
+                if b["type"] in ("heading", "caption", "title") or is_prose_para:
                     break
                 picked.append(b)
                 last_edge = b["bbox"][3] if direction == "below" else b["bbox"][1]
@@ -1786,6 +1960,7 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
             continue
         picked, direction = region
         rb = bbox_union([b["bbox"] for b in picked])
+        rb = [max(col_x0, rb[0]), rb[1], min(col_x1, rb[2]), rb[3]]
         words = words_in_rect_pymupdf(path, c["page"], rb, password) if meta.get("backend") == "pymupdf" and p["source"] != "ocr" else None
         frags = words_to_cells(words) if words else [l for b in picked for l in b["lines"]]
         tb = table_from_lines(frags)
@@ -1806,6 +1981,7 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
             continue
         tcount += 1
         tb.update({"id": f"T{tcount}", "page": c["page"], "caption": c["text"], "caption_block": c["id"], "label": cap_label(m),
+                   "degraded_table_fallback": True,
                    "method": "text-alignment (words clustered into rows/columns; verify against page)"})
         tables.append(tb)
         for b in picked:
@@ -1864,18 +2040,19 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
     refs = []
     for b in all_blocks:
         if b["type"] == "reference":
-            m = re.match(r"^\s*\[?(\d{1,3})[\].]", b["text"])
-            refs.append({"n": int(m.group(1)) if m else len(refs) + 1, "text": b["text"], "page": b["page"], "block": b["id"]})
+            m = re.match(r"^\s*(?:[\[［(（]\s*(\d{1,4})\s*[\]］)）]|(\d{1,4})[.)、])", b["text"])
+            n_val = int(m.group(1) or m.group(2)) if m else len(refs) + 1
+            refs.append({"n": n_val, "text": b["text"], "page": b["page"], "block": b["id"]})
     footnotes = [{"block": b["id"], "page": b["page"], "text": b["text"]} for b in all_blocks if b["type"] == "footnote"]
 
     title = next((b["text"] for b in all_blocks if b["type"] == "title"), None) or (meta.get("metadata", {}) or {}).get("title")
     abstract = None
     for i, b in enumerate(all_blocks):
         if b["type"] == "abstract":
-            abstract = {"block": b["id"], "page": b["page"], "text": re.sub(r"^\s*(abstract|摘\s*要)[\s.:—–-]*", "", b["text"], flags=re.I)}
+            abstract = {"block": b["id"], "page": b["page"], "text": re.sub(r"^\s*(?:a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|abstract|摘\s*要)[\s.:—–-]*", "", b["text"], flags=re.I)}
             break
-        if b["type"] == "heading" and re.match(r"^\s*(abstract|摘\s*要)", b["text"], re.I):
-            nxt = [x for x in all_blocks[i + 1:i + 6] if x["type"] in ("paragraph", "front_matter")]
+        if b["type"] == "heading" and re.match(r"^\s*(?:a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|abstract|摘\s*要)\b", b["text"], re.I):
+            nxt = [x for x in all_blocks[i + 1:i + 8] if x["type"] in ("paragraph", "front_matter") and len((x.get("text") or "").strip()) >= 40]
             if nxt:
                 abstract = {"block": nxt[0]["id"], "page": nxt[0]["page"], "text": nxt[0]["text"]}
                 nxt[0]["type"] = "abstract"

@@ -56,7 +56,7 @@ from pathlib import Path
 # Avoid __pycache__ inside an installed (possibly read-only) skill directory.
 sys.dont_write_bytecode = True
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 MAX_PIXELS = 60_000_000          # matches sciparse/pdf_engine raster guard
 DEFAULT_RENDER_DPI = 200
 DEFAULT_CROP_DPI = 220
@@ -292,6 +292,38 @@ def build_doctor_report():
 
     has_pdfplumber = module_available("pdfplumber")
     has_pypdf = module_available("pypdf") or module_available("PyPDF2")
+    has_yaml = module_available("yaml")
+    table_extract_info = {"available": False, "backend": None, "error": None}
+    if fitz is not None:
+        try:
+            _tdoc = fitz.open()
+            try:
+                _tp = _tdoc.new_page(width=200, height=200)
+                if hasattr(_tp, "find_tables"):
+                    _tp.find_tables()
+                    table_extract_info = {"available": True, "backend": "pymupdf.find_tables", "error": None}
+                else:
+                    table_extract_info = {
+                        "available": has_pdfplumber,
+                        "backend": "pdfplumber" if has_pdfplumber else "text_fallback",
+                        "error": "PyMuPDF Page.find_tables unavailable",
+                    }
+            finally:
+                _tdoc.close()
+        except Exception as exc:
+            table_extract_info = {
+                "available": has_pdfplumber,
+                "backend": "pdfplumber" if has_pdfplumber else "text_fallback",
+                "error": f"pymupdf.find_tables failed: {exc}",
+            }
+            hint = " (install PyYAML via `pip install pyyaml` to restore)" if "yaml" in str(exc).lower() else ""
+            warnings.append({
+                "code": "pymupdf_find_tables_degraded",
+                "message": f"PyMuPDF page.find_tables() raised {exc}; table extraction degrades to "
+                           f"{'pdfplumber' if has_pdfplumber else 'column-clamped text fallback'} with visual verification{hint}",
+            })
+    elif has_pdfplumber:
+        table_extract_info = {"available": True, "backend": "pdfplumber", "error": None}
     ocr_langs = [l for l in langs if l in ("eng", "chi_sim", "chi_tra", "osd") or l.startswith("chi")]
     has_chinese = any(l.startswith("chi") for l in langs)
     render_available = fitz is not None or bool(tools.get("pdftoppm"))
@@ -322,11 +354,14 @@ def build_doctor_report():
             "pymupdf": fitz_info,
             "pdfplumber": {"available": has_pdfplumber},
             "pypdf": {"available": has_pypdf},
+            "pyyaml": {"available": has_yaml},
+            "table_extraction": table_extract_info,
             "poppler": {"pdftotext": tools.get("pdftotext"), "pdftoppm": tools.get("pdftoppm"),
                         "pdfinfo": tools.get("pdfinfo"), "available": bool(tools.get("pdftotext"))},
         },
         "capabilities": {
             "text_extraction": text_available,
+            "structured_tables": bool(table_extract_info["available"]),
             "page_rendering": render_available,
             "region_cropping": render_available,
             "visual_fallback": render_available,
@@ -353,6 +388,8 @@ def doctor_text(report):
     L = [f"visual_tools doctor {report['version']}  status={report['status']}",
          f"python          {report['python']['version']}  ({report['python']['executable']})",
          f"pymupdf         {'yes ' + str(report['backends']['pymupdf']['version']) if report['backends']['pymupdf']['available'] else 'NO'}",
+         f"table_extract   {report['backends']['table_extraction'].get('backend') or 'none'}"
+         + (f" (degraded: {report['backends']['table_extraction']['error']})" if report['backends']['table_extraction'].get('error') else ""),
          f"pdfplumber      {'yes' if report['backends']['pdfplumber']['available'] else 'no'}",
          f"pdftotext       {report['backends']['poppler']['pdftotext'] or 'not found'}",
          f"pdftoppm        {report['backends']['poppler']['pdftoppm'] or 'not found'}",

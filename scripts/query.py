@@ -192,7 +192,7 @@ def _tail_ref_scan(d, blocks, target: str):
     tail = [b for b in blocks if int(b.get("page") or 0) >= start_p and b.get("type") not in ("caption", "figure_text", "table_text", "heading", "title")]
     t = re.escape(target)
     entry_pat = re.compile(
-        rf"(?:^|\n|\s)(?:[\[［]\s*{t}\s*[\]］]|{t}\.)\s*(?=[A-Z\u4e00-\u9fff])((?:(?!\s(?:[\[［]\d{{1,4}}[\]］]|\d{{1,4}}\.)\s*[A-Z\u4e00-\u9fff]).){{12,420}})",
+        rf"(?:^|\n|\s)(?:[\[［(（]\s*{t}\s*[\]］)）]|{t}\.)\s*(?=[A-Z\u4e00-\u9fff])((?:(?!\s(?:[\[［(（]\d{{1,4}}[\]］)）]|\d{{1,4}}\.)\s*[A-Z\u4e00-\u9fff]).){{12,420}})",
         re.S,
     )
     year_pat = re.compile(r"(?:19|20)\d{2}")
@@ -375,13 +375,13 @@ def main():
             matched = []
             is_num = bool(re.fullmatch(r"[A-Za-z]?\d{1,4}", target))
             if is_num:
-                num_pat = re.compile(rf"^\s*(?:[\[［]\s*{re.escape(target)}\s*[\]］]|{re.escape(target)}[.)、]\s*)", re.I)
-                explicit_any = re.compile(r"^\s*(?:[\[［]\s*\d{1,4}\s*[\]］]|\d{1,4}[.)、]\s)")
+                num_pat = re.compile(rf"^\s*(?:[\[［(（]\s*{re.escape(target)}\s*[\]］)）]|{re.escape(target)}[.)、]\s*)", re.I)
+                explicit_any = re.compile(r"^\s*(?:[\[［(（]\s*\d{1,4}\s*[\]］)）]|\d{1,4}[.)、]\s)")
                 list_has_numbers = sum(1 for r in refs if explicit_any.match(r.get("text") or "")) >= 2
                 for r in refs:
                     rtxt = (r.get("text") or "").strip()
-                    if len(re.sub(r"[\s\[\]［］\d.、)]", "", rtxt)) < 6:
-                        continue  # bare "[12]" marker whose body sits in another layout block
+                    if len(re.sub(r"[\s\[\]［］()（）\d.、)]", "", rtxt)) < 6:
+                        continue  # bare "[12]" / "(12)" marker whose body sits in another layout block
                     if num_pat.match(rtxt) or (
                         not list_has_numbers and target.isdigit() and r.get("n") == int(target)
                         and re.search(r"(?:19|20)\d{2}", rtxt) and re.search(r"[A-Z][a-z]+|[\u4e00-\u9fff]{2,}", rtxt)
@@ -390,7 +390,7 @@ def main():
                         matched.append(("REF", r.get("page"), r.get("block"), rtxt))
                 if not matched:
                     any_pat = re.compile(
-                        rf"(?:^|\s)(?:\[{re.escape(target)}\]|{re.escape(target)}\.\s)\s*(.+?)(?=(?:\s\[\d+\]|\s\d{{1,3}}\.\s+[A-Z\u4e00-\u9fff]|$))",
+                        rf"(?:^|\s)(?:[\[［(（]\s*{re.escape(target)}\s*[\]］)）]|{re.escape(target)}\.\s)\s*(.+?)(?=(?:\s[\[［(（]\d+[\]］)）]|\s\d{{1,3}}\.\s+[A-Z\u4e00-\u9fff]|$))",
                         re.S,
                     )
                     for b in blocks:
