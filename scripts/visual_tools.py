@@ -56,7 +56,7 @@ from pathlib import Path
 # Avoid __pycache__ inside an installed (possibly read-only) skill directory.
 sys.dont_write_bytecode = True
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 MAX_PIXELS = 60_000_000          # matches sciparse/pdf_engine raster guard
 DEFAULT_RENDER_DPI = 200
 DEFAULT_CROP_DPI = 220
@@ -1879,6 +1879,26 @@ def estimate_figure_region(fig, pages, blocks_by_page, by_id):
             if gap <= 120:
                 box = _union([box, cap_box])
                 method = "embedded_image_bbox_plus_caption"
+            elif gap <= H * 0.58 and _x_overlap(box, (cap_box[0] - 80.0, cap_box[2] + 80.0)) > 0:
+                # Incomplete sub-panel vector/bitmap cluster sitting above its caption (e.g., pure-vector multi-panel charts):
+                # union through to the caption unless substantial body prose separates them
+                y_lo, y_hi = min(box[3], cap_box[3]), max(box[1], cap_box[1])
+                xr_mid = (min(box[0], cap_box[0]), max(box[2], cap_box[2]))
+                prose_between = [
+                    b for b in blocks
+                    if isinstance(b.get("bbox"), list) and len(b["bbox"]) == 4
+                    and b["bbox"][1] >= y_lo - 2.0 and b["bbox"][3] <= y_hi + 2.0
+                    and _x_overlap(b["bbox"], xr_mid) > 0
+                    and b.get("type") in ("paragraph", "heading", "abstract")
+                    and len((b.get("text") or "").strip()) >= 110
+                    and not _is_chart_or_subpanel(b)
+                ]
+                if not prose_between:
+                    box = _union([box, cap_box])
+                    method = "embedded_subpanel_expanded_to_caption"
+                    notes.append("expanded incomplete sub-panel bbox through to caption across vector panels")
+                else:
+                    notes.append("caption is far from the embedded image; caption not merged into the crop")
             else:
                 notes.append("caption is far from the embedded image; caption not merged into the crop")
             # Guard against multi-panel figures (e.g., Nature main Figs 1-5) where an embedded sub-image only covers lower panels:
@@ -1972,6 +1992,160 @@ def estimate_figure_region(fig, pages, blocks_by_page, by_id):
     if clipped is None:
         return None, "estimate_failed", method, notes + ["estimated region is empty after clipping"]
     return clipped, "caption_region", method, notes
+
+
+def _refine_figure_bbox_pymupdf(fitz_doc, pno, fig, box, cap_box, other_caps):
+    """Refine a figure crop using actual PyMuPDF bitmaps, vector drawings, multi-line bilingual captions,
+    and tightly adjacent axis/panel labels (backported from e8ea0b93 cross-paper crop calibration)."""
+    if fitz_doc is None or not (isinstance(cap_box, (list, tuple)) and len(cap_box) == 4):
+        return box
+    try:
+        page = fitz_doc[pno - 1]
+        pw, ph = float(page.rect.width or 612.0), float(page.rect.height or 792.0)
+        cx0, cy0, cx1, cy1 = [float(v) for v in cap_box]
+        cap_spans_center = (cx0 < pw * 0.45 and cx1 > pw * 0.55)
+        cap_is_left = (cx1 <= pw * 0.54)
+        cap_is_right = (cx0 >= pw * 0.46)
+
+        graphics = []
+        for im in (page.get_image_info() or []):
+            ibb = im.get("bbox")
+            if ibb and len(ibb) == 4:
+                x0, y0, x1, y1 = [float(v) for v in ibb]
+                if (x1 - x0) >= 16.0 and (y1 - y0) >= 14.0 and (x1 - x0) < pw * 0.99 and ph * 0.04 <= y0 and y1 <= ph * 0.96:
+                    graphics.append([x0, y0, x1, y1])
+        draw_rects = []
+        raw_drs = page.get_drawings() or []
+        for dr in raw_drs[:4500]:
+            r = dr.get("rect")
+            if r is None:
+                continue
+            w, h = float(r.width), float(r.height)
+            if (w >= 3.0 or h >= 3.0) and w < pw * 0.98 and h < ph * 0.92 and ph * 0.045 <= float(r.y0) and float(r.y1) <= ph * 0.955:
+                draw_rects.append([float(r.x0), float(r.y0), float(r.x1), float(r.y1)])
+
+        # Check if a wide graphic sits directly above this caption (full-width figure with short caption)
+        wide_above = any(
+            g[3] <= cy0 + 24.0 and (cy0 - g[3]) <= ph * 0.45 and (g[2] - g[0]) > pw * 0.56
+            for g in graphics
+        )
+        if not wide_above:
+            wd = [r for r in draw_rects if r[3] <= cy0 + 24.0 and r[1] >= max(ph * 0.04, cy0 - ph * 0.55)]
+            if wd:
+                wdu = _union(wd)
+                if wdu and (wdu[2] - wdu[0]) > pw * 0.58 and (wdu[3] - wdu[1]) > 28.0:
+                    wide_above = True
+
+        has_side_cap = any(
+            abs(oc[1] - cy0) < ph * 0.14 and ((cap_is_left and oc[0] >= pw * 0.46) or (cap_is_right and oc[2] <= pw * 0.54))
+            for oc in other_caps
+        )
+        use_full_width = (cap_spans_center or wide_above) and not has_side_cap
+        band_x0 = pw * 0.02 if use_full_width else (pw * 0.02 if cap_is_left else pw * 0.47)
+        band_x1 = pw * 0.98 if use_full_width else (pw * 0.53 if cap_is_left else pw * 0.98)
+
+        same_band_others = [oc for oc in other_caps if min(oc[2], band_x1) - max(oc[0], band_x0) > 20.0]
+        prev_y = max([ph * 0.04] + [oc[3] for oc in same_band_others if oc[3] <= cy0 + 4.0])
+
+        # Stop upward scan at any long prose paragraph inside the same horizontal band above the figure
+        parts = []
+        y_min = max(prev_y, cy0 - ph * 0.78)
+        for g in graphics:
+            if g[1] >= y_min - 8.0 and g[3] <= cy0 + 14.0 and g[2] >= band_x0 and g[0] <= band_x1:
+                parts.append(g)
+        side_draws = [r for r in draw_rects if r[1] >= y_min - 4.0 and r[3] <= cy0 + 10.0 and r[2] >= band_x0 and r[0] <= band_x1]
+        if len(side_draws) >= 3:
+            du = _union(side_draws)
+            if du and (du[2] - du[0]) >= 32.0 and (du[3] - du[1]) >= 20.0:
+                parts.append(du)
+        if not parts:
+            return box
+        body_u = _union(parts)
+        if body_u is None:
+            return box
+        # Absorb tight axis labels, ticks & panel letters around body_u (never long prose sentences)
+        pad_x = 28.0 if (body_u[2] - body_u[0]) > pw * 0.54 else 22.0
+        extra_lbls = [body_u, [cx0, cy0, cx1, cy1]]
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            # Keep existing box if it is inside the same column band and above caption
+            if box[0] >= band_x0 - 20.0 and box[2] <= band_x1 + 20.0 and box[1] >= y_min - 12.0 and box[3] <= cy1 + 16.0:
+                extra_lbls.append(list(box))
+        d = page.get_text("dict") or {}
+        for blk in d.get("blocks") or []:
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines") or []:
+                lb = ln.get("bbox")
+                if not lb or len(lb) != 4:
+                    continue
+                lx0, ly0, lx1, ly1 = [float(v) for v in lb]
+                if ly0 < ph * 0.045 or ly1 > ph * 0.955:
+                    continue
+                if lx1 < body_u[0] - pad_x or lx0 > body_u[2] + pad_x or ly1 < body_u[1] - 22.0 or ly0 > cy1 + 20.0:
+                    continue
+                ltxt = "".join(str(sp.get("text") or "") for sp in (ln.get("spans") or [])).strip()
+                if not ltxt:
+                    continue
+                cjk_n = len(re.findall(r"[\u4e00-\u9fff]", ltxt))
+                if (len(ltxt) > 52 and ((lx1 - lx0) > pw * 0.36 or re.search(r"[。；.!?]\s*$", ltxt))) or (cjk_n >= 16 and (lx1 - lx0) > pw * 0.34):
+                    continue
+                extra_lbls.append([lx0, ly0, lx1, ly1])
+        merged = _union(extra_lbls)
+        if merged:
+            merged = [merged[0] - 6.0, merged[1] - 12.0, merged[2] + 6.0, merged[3] + 6.0]
+        return _clip(merged, pw, ph) if merged else box
+    except Exception:
+        return box
+
+
+def _refine_table_crop_pymupdf(fitz_doc, pno, tbbox, top_y, bot_y, W, H):
+    """Snap table vertical crop band to horizontal booktabs rules + bilingual caption + compact bottom footnotes."""
+    if fitz_doc is None or not (isinstance(tbbox, (list, tuple)) and len(tbbox) == 4):
+        return top_y, bot_y
+    try:
+        page = fitz_doc[pno - 1]
+        tx0, ty0, tx1, ty1 = [float(v) for v in tbbox]
+        tw = max(1.0, tx1 - tx0)
+        hlines = []
+        raw_drs = page.get_drawings() or []
+        if len(raw_drs) <= 12000:
+            for dr in raw_drs[:5000]:
+                r = dr.get("rect")
+                if r is None:
+                    continue
+                x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+                w, h = x1 - x0, y1 - y0
+                if w >= max(45.0, tw * 0.45) and h <= 3.5 and y0 >= H * 0.04 and y1 <= H * 0.96:
+                    ov = min(x1, tx1) - max(x0, tx0)
+                    if ov / min(w, tw) >= 0.50:
+                        hlines.append([x0, y0, x1, y1])
+        if len(hlines) >= 2:
+            hlines.sort(key=lambda r: r[1])
+            near = [hl for hl in hlines if hl[1] >= top_y - 24.0 and hl[3] <= bot_y + 36.0]
+            if len(near) >= 2:
+                bot_y = max(bot_y, near[-1][3])
+                # Include up to 2 compact footnote lines right below the bottom horizontal rule
+                note_re = re.compile(r"^(?:注\s*[：:]|表注|Notes?\s*[：:.]|[*†‡§#]\s*[Pp]\s*[<≤=]|Abbreviations?\s*[：:]|与对照组|与干预前)", re.I)
+                cur_b = bot_y
+                added = 0
+                for blk in sorted(page.get_text("blocks") or [], key=lambda b: float(b[1])):
+                    if len(blk) < 5:
+                        continue
+                    by0, by1 = float(blk[1]), float(blk[3])
+                    btxt = re.sub(r"\s+", " ", str(blk[4] or "").strip())
+                    if not btxt or by0 < cur_b - 3.0 or by0 > cur_b + 20.0 or by1 > H * 0.96:
+                        continue
+                    if (added == 0 and note_re.search(btxt)) or (added > 0 and len(btxt) <= 120):
+                        cur_b = max(cur_b, by1)
+                        bot_y = max(bot_y, cur_b)
+                        added += 1
+                        if added >= 2:
+                            break
+                    else:
+                        break
+        return top_y, bot_y
+    except Exception:
+        return top_y, bot_y
 
 
 def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode="auto",
@@ -2123,6 +2297,23 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
     multi_panel_kw = re.compile(r"(?:[（(]\s*[a-zA-Z]\d?\s*[）)]|子图|三维|分岔|相图|时域|频谱|多面板)", re.I)
     shared_fig_page_cache = {}  # pno -> (path_str, file_name, info)
 
+    # Open PyMuPDF handle once (when available) for precision vector/table crop calibration
+    fitz_ref_doc = None
+    try:
+        _fm = fitz_module()
+        if _fm is not None and pdf_path.is_file():
+            fitz_ref_doc = _fm.open(str(pdf_path))
+            if getattr(fitz_ref_doc, "needs_pass", False):
+                fitz_ref_doc.authenticate(password or "")
+    except Exception:
+        fitz_ref_doc = None
+
+    # Pre-index all caption boxes per page so figure refinement never intrudes into an adjacent figure/table
+    cap_boxes_by_page = defaultdict(list)
+    for b in doc.get("blocks") or []:
+        if b.get("type") == "caption" and isinstance(b.get("bbox"), (list, tuple)) and len(b["bbox"]) == 4:
+            cap_boxes_by_page[int(b.get("page") or 0)].append([float(v) for v in b["bbox"]])
+
     for fig in all_figs:
         fid = str(fig.get("id") or f"figure-{figure_items + 1}")
         label = fig.get("label") or fid
@@ -2134,6 +2325,16 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
         box, scope, method, notes = estimate_figure_region(fig, pages, blocks_by_page, by_id)
         cap_txt = str(fig.get("caption") or "")
         cap_box = fig.get("caption_bbox")
+        if fitz_ref_doc is not None and isinstance(cap_box, (list, tuple)) and len(cap_box) == 4:
+            other_caps = [
+                oc for oc in cap_boxes_by_page.get(pno, [])
+                if not (abs(oc[1] - float(cap_box[1])) < 8.0 and abs(oc[0] - float(cap_box[0])) < 24.0)
+            ]
+            ref_box = _refine_figure_bbox_pymupdf(fitz_ref_doc, pno, fig, box, cap_box, other_caps)
+            if ref_box is not None and (box is None or ((ref_box[2] - ref_box[0]) * (ref_box[3] - ref_box[1])) > ((box[2] - box[0]) * (box[3] - box[1])) * 1.15):
+                box = ref_box
+                method = f"{method}+vector_refined"
+                notes.append("calibrated crop against page bitmaps, vector drawings and adjacent labels")
 
         # Detect cross-page figure risk (caption sits near top of page with very small panel area above it)
         cross_page_prev = None
@@ -2302,11 +2503,14 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
                         break
                     if pb.get("type") == "table_text" or note_pat.match(ptxt) or len(ptxt) <= 140:
                         bot_y = max(bot_y, float(pbb[3]))
+            # Calibrate against actual horizontal booktabs rules + compact table footnotes (prevents bottom clipping)
+            if fitz_ref_doc is not None:
+                top_y, bot_y = _refine_table_crop_pymupdf(fitz_ref_doc, pno, tbbox, top_y, bot_y, W, H)
             crop_box = [
                 round(W * 0.02, 1),
-                round(max(H * 0.02, top_y - 72.0), 1),
+                round(max(H * 0.02, top_y - 48.0), 1),
                 round(W * 0.98, 1),
-                round(min(H * 0.985, bot_y + 108.0), 1),
+                round(min(H * 0.985, bot_y + 42.0), 1),
             ]
             tag = f"table-{re.sub(r'[^A-Za-z0-9_.-]+', '_', tid)}-p{pno}"
             target = fb_dir / f"{tag}.png"
@@ -2339,6 +2543,12 @@ def auto_fallback(pdf_path, doc_json_path, out_dir, dpi=DEFAULT_RENDER_DPI, mode
         table_items += 1
         if progress:
             progress(f"{tid}: wrote {fname} ({render_scope})")
+
+    if fitz_ref_doc is not None:
+        try:
+            fitz_ref_doc.close()
+        except Exception:
+            pass
 
     manifest["counts"] = {"pages": page_items, "figures": figure_items, "tables": table_items,
                           "items": len(manifest["items"]), "failures": len(manifest["failures"])}

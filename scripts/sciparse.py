@@ -39,7 +39,7 @@ from collections import Counter, defaultdict
 sys.dont_write_bytecode = True
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.1.3"
+VERSION = "1.1.4"
 
 # --------------------------------------------------------------------------------------
 # small helpers
@@ -378,8 +378,13 @@ def load_pymupdf(path, pages_wanted, password=None):
             pass
         drawings = []
         hrules = []
+        raw_drawing_count = 0
         try:
-            for dr in page.get_drawings():
+            raw_drs = page.get_drawings() or []
+            raw_drawing_count = len(raw_drs)
+            # Cap per-page primitive scan on ultra-dense vector scatter/phase-portrait plots (50k-300k paths)
+            scan_drs = raw_drs if raw_drawing_count <= 8000 else raw_drs[:8000]
+            for dr in scan_drs:
                 r = dr.get("rect")
                 if r is None:
                     continue
@@ -387,15 +392,17 @@ def load_pymupdf(path, pages_wanted, password=None):
                 drawings.append(b)
                 if (b[3] - b[1]) < 2.5 and (b[2] - b[0]) > 15:
                     hrules.append(b)
-                for it in dr.get("items", []):
-                    if it[0] == "l":
-                        p1, p2 = it[1], it[2]
-                        if abs(p1.y - p2.y) < 1.0 and abs(p1.x - p2.x) > 15:
-                            hrules.append([min(p1.x, p2.x), p1.y, max(p1.x, p2.x), p1.y])
+                if raw_drawing_count <= 12000:
+                    for it in dr.get("items", []):
+                        if it[0] == "l":
+                            p1, p2 = it[1], it[2]
+                            if abs(p1.y - p2.y) < 1.0 and abs(p1.x - p2.x) > 15:
+                                hrules.append([min(p1.x, p2.x), p1.y, max(p1.x, p2.x), p1.y])
         except Exception:
             pass
         pages.append({"page": pno, "width": W, "height": H, "rotation": page.rotation, "lines": lines,
-                      "images": images, "drawings": drawings[:4000], "hrules": hrules[:2000], "source": "pymupdf"})
+                      "images": images, "drawings": drawings[:4000], "drawing_count": raw_drawing_count,
+                      "hrules": hrules[:2000], "source": "pymupdf"})
     doc.close()
     return meta, pages
 
@@ -955,13 +962,16 @@ CAPTION_RE = re.compile(
 _CAPTION_PROSE_CONT_RE = re.compile(
     r"^\s*(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s+"
     r"(?:shows?|illustrates?|compares?|presents?|demonstrates?|indicates?|summarizes?|reports?|lists?|displays?|depicts?|plots?|gives?|"
-    r"is|are|was|were|can|will|has|have|and|or|in|of|to|as|for|with|at|by|on|from|that|which)\b",
+    r"is|are|was|were|can|will|has|have|and|or|in|of|to|as|for|with|at|by|on|from|that|which)\b"
+    r"|^\s*(?:tables|figures|figs\.)\s*\d"
+    r"|^\s*(?:图|表)\s*(?:\d+(?:[.-]\d+)?|[一二三四五六七八九十]+)\s*(?:可知|可见|表明|显示|所示|列出|给出|说明|反映|对比|统计|分别|中|为|是|的|和|与|第\s*[（(]?\s*\d+\s*[）)]?)",
     re.I,
 )
-HEAD_NUM_RE = re.compile(r"^\s*((?P<num>(\d+(\.\d+){0,3}|[IVX]{1,5}|[A-H](\.\d+){0,3}))[.)]?\s+|(?P<cn>第[一二三四五六七八九十百\d]+[章节部分])\s*|(?P<cnum>[一二三四五六七八九十]+、)\s*)(?P<title>\S.{0,120})$")
-UNNUM_HEAD_RE = re.compile(r"^\s*[■▪●◆•□▫❖▸►▶\u25a0-\u25ff]*\s*(a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|abstract|introduction|related work|background|methods?|methodology|materials and methods|results?|discussion|conclusions?|acknowledge?ments?|references|bibliography|appendix|appendices|supplementary.*|experiments?|evaluation|limitations?|summary|keywords|data availability|author contributions|funding|conflicts? of interest|competing interests|摘要|关键词|引言|前言|结论|讨论|参考文献|致谢|附录)\b[\s.:：]*$", re.I)
+_BARE_CAP_REF_RE = re.compile(r"^\s*(?:fig\.?|figure|table|tab\.?)\s*[A-Za-z]?\d+(?:\.\d+)?\.?\s*$", re.I)
+HEAD_NUM_RE = re.compile(r"^\s*((?P<num>(\d+(\.\d+){0,3}|[IVX]{1,5}|[A-H](\.\d+){0,3}))[.)]?\s+|(?P<cn>第[一二三四五六七八九十百\d]+[章节部分])\s*|(?P<cnum>[一二三四五六七八九十]+、)\s*|(?P<cpar>[（(][一二三四五六七八九十]+[）)])\s*)(?P<title>\S.{0,120})$")
+UNNUM_HEAD_RE = re.compile(r"^\s*[■▪●◆•□▫❖▸►▶\u25a0-\u25ff]*\s*(a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|abstract|résumé|resumen|zusammenfassung|introduction|related work|background|methods?|methodology|materials and methods|results?|discussion|conclusions?|acknowledge?ments?|references|références|bibliographie|bibliography|literatur(?:verzeichnis)?|referencias|bibliografía|appendix|appendices|supplementary.*|experiments?|evaluation|limitations?|summary|keywords|data availability|author contributions|funding|conflicts? of interest|competing interests|摘要|关键词|引言|前言|结论|讨论|参考文献|致谢|附录)\b[\s.:：]*$", re.I)
 REF_HEAD_RE = re.compile(
-    r"^\s*[■▪●◆•□▫❖▸►▶\u25a0-\u25ff]*\s*((\d+|[IVX]+)\.?\s*)?(references(?:\s+and\s+notes)?|bibliography|literature cited|works cited|"
+    r"^\s*[■▪●◆•□▫❖▸►▶\u25a0-\u25ff]*\s*((\d+|[IVX]+)\.?\s*)?(references(?:\s+and\s+notes)?|références|bibliography|bibliographie|bibliografía|referencias|literatur(?:verzeichnis)?|literature cited|works cited|"
     r"参考文献(?:与注释)?|注释与参考文献|引用文献|主要参考文献)\s*(?:[:：]|\s*[/—–\-|]\s*[^\n]{1,40})?\s*$",
     re.I,
 )
@@ -1087,7 +1097,8 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             masthead_y_max = max(masthead_y_max, float(b["bbox"][3]))
     _ARTICLE_TYPE_RE = re.compile(
         r"^(?:full\s+length\s+article|original\s+(?:research\s+)?article|research\s+(?:article|paper)|"
-        r"review\s+article|short\s+communication|article|review|letter|correspondence|editorial|perspective|communication)$",
+        r"review\s+article|short\s+communication|article|review|letter|correspondence|editorial|perspective|communication|"
+        r"《[^》]{1,40}》\s*网络首发论文|网络首发论文|博士学位论文|硕士学位论文|专业学位论文|学位论文)$",
         re.I,
     )
     fp = [
@@ -1096,6 +1107,7 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
         and 6 <= len(b["text"].strip()) < 300 and not b.get("in_figure") and not b.get("in_table")
         and (masthead_y_max <= 0 or b["bbox"][1] >= masthead_y_max - 2.0)
         and not _ARTICLE_TYPE_RE.match(b["text"].strip())
+        and not _ARTICLE_TYPE_RE.match(re.sub(r"\s+", "", b["text"].strip()))
     ]
     if not fp:
         fp = [b for b in blocks if b["page"] == first_page_no and b["bbox"][1] < pages_by_no[first_page_no]["height"] * 0.5
@@ -1146,7 +1158,26 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
         typ = "paragraph"
         level = None
         size_ok = p.get("source") in ("pymupdf", "pdfplumber")
-        if b.get("in_table"):
+        # Check real captions BEFORE in_table/in_figure so figure/table captions inside drawing clusters are never swallowed
+        is_bare_ref = bool(_BARE_CAP_REF_RE.match(t))
+        is_real_caption = bool(
+            CAPTION_RE.match(t) and not _CAPTION_PROSE_CONT_RE.match(t)
+            and (not is_bare_ref or bold or lines[0]["bold"])
+            and (
+                bold or lines[0]["bold"]
+                or not size_ok
+                or re.match(r"^\s*(?:图版|图|表|算法)", t)
+                or re.match(r"^\s*(?:extended\s+data|supplementary|fig\.?|figure|table|tab\.?)[^.\n]{0,20}[:|：—–]", t, re.I)
+                or (size < body_size * 0.96 and len(t) > 12)
+                or (
+                    len(lines) <= 3 and len(t) <= 260 and not is_bare_ref
+                    and re.match(r"^\s*(?:extended\s+data\s+|supplementary\s+|supp\.?\s*)?(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s*\.\s*(?![a-z])", t, re.I)
+                )
+            )
+        )
+        if is_real_caption:
+            typ = "caption"
+        elif b.get("in_table"):
             typ = "table_text"
         elif b.get("in_figure"):
             typ = "figure_text"
@@ -1158,18 +1189,6 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             typ = "reference"
             in_refs = True
             after_refs = True
-        elif CAPTION_RE.match(t) and not _CAPTION_PROSE_CONT_RE.match(t) and (
-            bold or lines[0]["bold"]
-            or not size_ok
-            or re.match(r"^\s*(?:图版|图|表|算法)", t)
-            or re.match(r"^\s*(?:extended\s+data|supplementary|fig\.?|figure|table|tab\.?)[^.\n]{0,20}[:|：—–]", t, re.I)
-            or (size < body_size * 0.96 and len(t) > 12)
-            or (
-                len(lines) <= 3 and len(t) <= 260
-                and re.match(r"^\s*(?:extended\s+data\s+|supplementary\s+|supp\.?\s*)?(?:fig\.?|figure|table|tab\.?)\s*(?:[A-Z]?\d+(?:\.\d+)?[a-z]?|[IVX]+)\s*\.\s*(?![a-z])", t, re.I)
-            )
-        ):
-            typ = "caption"
         elif b is title_block:
             typ = "title"
             title_done = True
@@ -1189,6 +1208,8 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
                (size_ok and size >= body_size * 1.15 and (HEAD_NUM_RE.match(t) or UNNUM_HEAD_RE.match(t) or len(t) < 70)) or
                (not size_ok and len(lines) == 1 and len(t) < 70 and re.match(r"^\s*(\d+(\.\d+){0,3}\.?|[IVX]{1,5}\.)\s+[A-Z\u3400-\u9fff][^.]*$", t)) or
                (UNNUM_HEAD_RE.match(t) and not t.strip()[:1].islower()) or
+               (len(lines) == 1 and len(t) <= 44 and not re.search(r"[。！？；，,：:.]$", t)
+                and re.match(r"^\s*(?:[一二三四五六七八九十]+、\s*\S|[（(][一二三四五六七八九十]+[）)]\s*\S)", t)) or
                (HEAD_NUM_RE.match(t) and re.match(r"^\s*\d+(\.\d+)*\.?\s+[A-Z][^.]{0,80}$", t) and not re.search(r"\d\s*$", t)
                 and len(t.split()) <= 12 and (bold or size > body_size * 1.0 or lines[0]["text"].isupper())))):
             typ = "heading"
@@ -1199,9 +1220,9 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
                 level = 1
             elif re.match(r"^\s*[A-H]\.\s", t):
                 level = 1 if after_refs else 2
-            elif re.match(r"^\s*第.+章", t):
+            elif re.match(r"^\s*第.+章", t) or re.match(r"^\s*[一二三四五六七八九十]+、", t):
                 level = 1
-            elif re.match(r"^\s*第.+节", t):
+            elif re.match(r"^\s*第.+节", t) or re.match(r"^\s*[（(][一二三四五六七八九十]+[）)]", t):
                 level = 2
             else:
                 level = None  # decided by font size later
@@ -1236,7 +1257,7 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
             seen_title = True
             continue
         if b["type"] == "abstract" or (b["type"] == "heading" and (UNNUM_HEAD_RE.match(b["text"]) or
-                                                                   re.match(r"^\s*(1|I)\.?\s+[A-Z]", b["text"]))):
+                                                                   re.match(r"^\s*(?:1|I)\.?\s+[A-Z\u4e00-\u9fff]|^\s*一、\s*\S", b["text"]))):
             break
         if (seen_title or has_p1_title) and b["type"] in ("paragraph", "footnote", "list_item", "equation", "heading"):
             b.pop("level", None)
@@ -1414,12 +1435,22 @@ def split_line_by_gaps(page_lines_raw):
 
 
 def _is_non_data_layout_grid(pno: int, rows: list[list[str]]) -> bool:
-    """Filter publisher front-matter layout boxes (Elsevier ARTICLE INFO | ABSTRACT) and numbered display-equation grids before marking in_table."""
+    """Filter publisher front-matter layout boxes (Elsevier ARTICLE INFO | ABSTRACT, Chinese vol/issue mastheads),
+    TOC dotted-leader pages, and numbered display-equation grids before marking in_table."""
     if not rows:
         return True
     if pno == 1:
         top_txt = " ".join(str(c or "") for r in rows[:3] for c in r)
         if re.search(r"A\s*R\s*T\s*I\s*C\s*L\s*E\s+I\s*N\s*F\s*O|A\s*B\s*S\s*T\s*R\s*A\s*C\s*T", top_txt, re.I):
+            return True
+        if len(rows) <= 3 and re.search(r"第\s*\d+\s*卷.{0,12}第\s*\d+\s*期|Vol\.?\s*\d+.{0,10}No\.?\s*\d+", top_txt, re.I):
+            return True
+    # Dotted-leader TOC / List of Figures / List of Tables misdetected as multi-column tables
+    non_empty_rows = [" ".join(str(c or "").strip() for c in r if str(c or "").strip()) for r in rows]
+    non_empty_rows = [s for s in non_empty_rows if s]
+    if len(non_empty_rows) >= 4:
+        dot_leader_rows = sum(1 for s in non_empty_rows if re.search(r"\.{4,}|…{2,}|·{4,}", s))
+        if dot_leader_rows >= max(3, int(len(non_empty_rows) * 0.35)):
             return True
     # Pure display-equation list misdetected as a 2-col table (col 2 is mostly "(1)", "(2)", "(3)"...)
     n_cols = max((len(r) for r in rows), default=0)
@@ -1806,17 +1837,22 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
     body_size = sz.most_common(1)[0][0] if sz else 10.0
 
     # ---- tables (ruled) first so their lines are not merged into paragraphs
+    # Skip PyMuPDF find_tables() on ultra-dense vector scatter/phase-portrait pages (>12k primitives) where it can stall 60-90s/page;
+    # any captioned table on such pages falls back in <10ms to column-isolated text alignment with mandatory visual verify.
+    table_cand_pages = [p["page"] for p in pages if p["source"] != "ocr" and int(p.get("drawing_count") or 0) <= 12000]
     tables_by_page = detect_tables_pymupdf(
-        path, [p["page"] for p in pages if p["source"] != "ocr"], password, warnings_out=warnings
-    ) if meta.get("backend") == "pymupdf" else {}
+        path, table_cand_pages, password, warnings_out=warnings
+    ) if meta.get("backend") == "pymupdf" and table_cand_pages else {}
     page_gutters = {}
 
     pages_by_no = {p["page"]: p for p in pages}
     all_blocks = []
     page_info = []
+    # Pre-pass: mark in_table / in_figure and detect per-page gutters, then let table/figure-heavy pages
+    # in predominantly 2-column documents inherit the consensus center gutter so one-sided tables never bleed into prose.
+    raw_gutters_by_page = {}
     for p in pages:
         W, H = p["width"], p["height"]
-        # figure regions: images + dense drawing clusters
         fig_regions = [] if p["source"] == "ocr" else [b for b in p["images"] if 0.01 * W * H < (b[2] - b[0]) * (b[3] - b[1]) < 0.8 * W * H]
         fig_regions += drawing_clusters(p, W, H)
         tbls = tables_by_page.get(p["page"], [])
@@ -1829,7 +1865,30 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
             for fr in fig_regions:
                 if inside(l["bbox"], fr, frac=0.8) and len(l["text"]) < 80:
                     l["in_figure"] = True
-        gutters = find_gutters(p["lines"], W, H)
+        raw_gutters_by_page[p["page"]] = find_gutters(p["lines"], W, H)
+
+    # Consensus 2-column gutter for predominantly 2-column documents
+    two_col_gs = [g[0] for g in raw_gutters_by_page.values() if len(g) == 1]
+    consensus_g = None
+    if len(pages) >= 4 and len(two_col_gs) >= max(3, int(len(pages) * 0.55)):
+        gx0_med = sorted(x[0] for x in two_col_gs)[len(two_col_gs) // 2]
+        gx1_med = sorted(x[1] for x in two_col_gs)[len(two_col_gs) // 2]
+        consensus_g = (gx0_med, gx1_med)
+
+    for p in pages:
+        W, H = p["width"], p["height"]
+        gutters = raw_gutters_by_page.get(p["page"], [])
+        if not gutters and consensus_g is not None and p["page"] > 1:
+            gx0, gx1 = consensus_g
+            all_vis = [l for l in p["lines"] if not l.get("role") and abs(l["dir"][1]) < 0.5]
+            if len(all_vis) >= 6:
+                cross_lines = [l for l in all_vis if l["bbox"][0] < gx0 - 2.0 and l["bbox"][2] > gx1 + 2.0]
+                non_cross = [l for l in all_vis if not (l["bbox"][0] < gx0 - 2.0 and l["bbox"][2] > gx1 + 2.0)]
+                left_c = sum(1 for l in non_cross if l["bbox"][2] <= gx0 + 4.0)
+                right_c = sum(1 for l in non_cross if l["bbox"][0] >= gx1 - 4.0)
+                # Inherit consensus 2-column gutter when both sides have content (including tables/figures) and <35% lines cross center
+                if left_c >= 3 and right_c >= 3 and (len(cross_lines) / len(all_vis)) < 0.35:
+                    gutters = [consensus_g]
         page_gutters[p["page"]] = gutters
         ordered = order_lines(p["lines"], gutters, W, H)
         blocks = group_blocks(p, ordered, body_size)
