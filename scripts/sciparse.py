@@ -39,7 +39,7 @@ from collections import Counter, defaultdict
 sys.dont_write_bytecode = True
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 
 # --------------------------------------------------------------------------------------
 # small helpers
@@ -143,14 +143,31 @@ def parse_pages_arg(spec, n):
 
 LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl",
              "\ufb05": "st", "\ufb06": "st", "\u00ad": "", "\u200b": "", "\ufeff": ""}
+_SYMBOL_PUA_TRANS = str.maketrans({
+    "\uf020": " ", "\uf0a0": " ", "\uf0b7": "•", "\uf0a7": "§", "\uf0b0": "°",
+    "\uf0b1": "±", "\uf0b4": "×", "\uf0d7": "×", "\uf0b8": "÷", "\uf02d": "−", "\uf0be": "—",
+    "\uf0a3": "≤", "\uf0b3": "≥", "\uf0bb": "≈", "\uf0b9": "≠", "\uf0ba": "≡",
+    "\uf0ae": "→", "\uf0ac": "←", "\uf0ad": "↑", "\uf0af": "↓", "\uf0ab": "↔",
+    "\uf0de": "⇒", "\uf0dc": "⇐", "\uf0db": "⇔", "\uf0a5": "∞", "\uf0b6": "∂",
+    "\uf0e5": "∑", "\uf0f2": "∫", "\uf0d5": "∏", "\uf0d6": "√", "\uf0ce": "∈",
+    "\uf0cf": "∉", "\uf022": "∀", "\uf024": "∃", "\uf0c5": "⊕", "\uf0c4": "⊗",
+    "\uf05e": "⊥", "\uf0d0": "∠", "\uf0d1": "∇",
+    "\uf044": "Δ", "\uf046": "Φ", "\uf047": "Γ", "\uf04c": "Λ", "\uf050": "Π",
+    "\uf051": "Θ", "\uf053": "Σ", "\uf057": "Ω", "\uf058": "Ξ", "\uf059": "Ψ",
+    "\uf061": "α", "\uf062": "β", "\uf067": "γ", "\uf064": "δ", "\uf065": "ε",
+    "\uf07a": "ζ", "\uf068": "η", "\uf071": "θ", "\uf06b": "κ", "\uf06c": "λ",
+    "\uf06d": "μ", "\uf06e": "ν", "\uf078": "ξ", "\uf070": "π", "\uf072": "ρ",
+    "\uf073": "σ", "\uf074": "τ", "\uf066": "φ", "\uf06a": "ϕ", "\uf063": "χ",
+    "\uf079": "ψ", "\uf077": "ω", "\uf076": "ϖ",
+    **LIGATURES,
+})
 _UNICODE_SPACES_RE = re.compile(r"[\u00a0\u2002-\u200a\u202f\u205f]")
 
 
 def clean_text(s):
     if not s:
         return ""
-    for k, v in LIGATURES.items():
-        s = s.replace(k, v)
+    s = s.translate(_SYMBOL_PUA_TRANS)
     s = _UNICODE_SPACES_RE.sub(" ", s)
     return s
 
@@ -317,6 +334,10 @@ def load_pymupdf(path, pages_wanted, password=None):
         import pymupdf as fitz  # noqa
     except Exception:
         import fitz  # type: ignore
+    try:
+        fitz.TOOLS.mupdf_display_errors(False)
+    except Exception:
+        pass
     doc = fitz.open(path)
     meta = {"backend": "pymupdf", "backend_version": getattr(fitz, "VersionBind", getattr(fitz, "__version__", "?")),
             "page_count": doc.page_count, "metadata": {k: v for k, v in (doc.metadata or {}).items() if v},
@@ -347,9 +368,16 @@ def load_pymupdf(path, pages_wanted, password=None):
                     t = clean_text(sp.get("text", ""))
                     if t == "":
                         continue
+                    sbb = list(sp.get("bbox"))
+                    # Deduplicate overlapping ghost-bold spans emitted at identical coordinates by Word/MathType
+                    if spans and spans[-1]["text"] == t:
+                        pbb = spans[-1]["bbox"]
+                        if abs(sbb[0] - pbb[0]) <= 1.2 and abs(sbb[1] - pbb[1]) <= 1.2:
+                            spans[-1]["flags"] = spans[-1]["flags"] | 16
+                            continue
                     spans.append({"text": t, "size": float(sp.get("size", 0)), "font": sp.get("font", ""),
-                                  "flags": int(sp.get("flags", 0)), "bbox": list(sp.get("bbox")),
-                                  "oy": float(sp.get("origin", (0, sp["bbox"][3]))[1])})
+                                  "flags": int(sp.get("flags", 0)), "bbox": sbb,
+                                  "oy": float(sp.get("origin", (0, sbb[3]))[1])})
                 if not spans or not "".join(s["text"] for s in spans).strip():
                     continue
                 text = "".join(s["text"] for s in spans)
@@ -380,29 +408,41 @@ def load_pymupdf(path, pages_wanted, password=None):
         hrules = []
         raw_drawing_count = 0
         try:
-            raw_drs = page.get_drawings() or []
+            raw_drs = (page.get_cdrawings() if hasattr(page, "get_cdrawings") else page.get_drawings()) or []
             raw_drawing_count = len(raw_drs)
-            # Cap per-page primitive scan on ultra-dense vector scatter/phase-portrait plots (50k-300k paths)
-            scan_drs = raw_drs if raw_drawing_count <= 8000 else raw_drs[:8000]
-            for dr in scan_drs:
+            heavy_vec = raw_drawing_count > 6000
+            for dr in raw_drs:
+                if len(drawings) >= 4000 and len(hrules) >= 2000:
+                    break
                 r = dr.get("rect")
                 if r is None:
                     continue
-                b = [r.x0, r.y0, r.x1, r.y1]
-                drawings.append(b)
-                if (b[3] - b[1]) < 2.5 and (b[2] - b[0]) > 15:
-                    hrules.append(b)
-                if raw_drawing_count <= 12000:
-                    for it in dr.get("items", []):
-                        if it[0] == "l":
-                            p1, p2 = it[1], it[2]
-                            if abs(p1.y - p2.y) < 1.0 and abs(p1.x - p2.x) > 15:
-                                hrules.append([min(p1.x, p2.x), p1.y, max(p1.x, p2.x), p1.y])
+                if isinstance(r, (tuple, list)):
+                    b = [float(r[0]), float(r[1]), float(r[2]), float(r[3])]
+                else:
+                    b = [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]
+                if len(drawings) < 4000:
+                    drawings.append(b)
+                if len(hrules) < 2000:
+                    if (b[3] - b[1]) < 2.5 and (b[2] - b[0]) > 15:
+                        hrules.append(b)
+                    elif not heavy_vec:
+                        items = dr.get("items") or []
+                        if len(items) <= 120:
+                            for it in items:
+                                if it[0] == "l":
+                                    p1, p2 = it[1], it[2]
+                                    x1_p, y1_p = (float(p1[0]), float(p1[1])) if isinstance(p1, (tuple, list)) else (float(p1.x), float(p1.y))
+                                    x2_p, y2_p = (float(p2[0]), float(p2[1])) if isinstance(p2, (tuple, list)) else (float(p2.x), float(p2.y))
+                                    if abs(y1_p - y2_p) < 1.0 and abs(x1_p - x2_p) > 15:
+                                        hrules.append([min(x1_p, x2_p), y1_p, max(x1_p, x2_p), y1_p])
+                                        if len(hrules) >= 2000:
+                                            break
         except Exception:
             pass
         pages.append({"page": pno, "width": W, "height": H, "rotation": page.rotation, "lines": lines,
-                      "images": images, "drawings": drawings[:4000], "drawing_count": raw_drawing_count,
-                      "hrules": hrules[:2000], "source": "pymupdf"})
+                      "images": images, "drawings": drawings, "drawing_count": raw_drawing_count,
+                      "hrules": hrules, "source": "pymupdf"})
     doc.close()
     return meta, pages
 
@@ -1061,6 +1101,29 @@ def group_blocks(page, ordered, body_size):
     return blocks
 
 
+_COMPOUND_HYPHEN_PREFIXES = frozenset({
+    "self", "non", "pre", "post", "co", "re", "semi", "anti", "multi", "cross",
+    "inter", "intra", "sub", "super", "micro", "macro", "nano", "high", "low",
+    "real", "long", "short", "two", "three", "four", "one", "full", "half",
+    "well", "all", "mid", "end", "up", "down", "out", "in", "on", "off",
+    "over", "under", "meta", "quasi", "pseudo", "auto", "bio", "geo",
+    "electro", "thermo", "hydro", "photo", "magneto", "neuro", "socio",
+    "open", "closed", "large", "small", "fast", "slow", "wide", "deep",
+    "single", "double", "triple", "zero", "first", "second", "third",
+    "state", "time", "space", "phase", "field", "power", "grid", "line",
+    "fine", "solid", "data", "model", "fault", "error", "energy", "water",
+    "difference", "differences", "of", "to", "by", "at", "per",
+})
+_COMPOUND_HYPHEN_SUFFIXES = frozenset({
+    "based", "driven", "free", "like", "wise", "level", "scale", "order",
+    "side", "step", "stage", "term", "time", "rate", "type", "mode", "modes",
+    "wave", "band", "line", "form", "state", "field", "force", "value",
+    "point", "range", "width", "length", "depth", "space", "layer", "phase",
+    "dependent", "independent", "tolerant", "tuning", "tuned", "qubit", "dose",
+    "sectional", "attention", "dimensional", "world", "scale", "specific", "related",
+})
+
+
 def join_lines(lines, rich=False):
     out = ""
     key = "rich" if rich else "text"
@@ -1071,8 +1134,15 @@ def join_lines(lines, rich=False):
             out = t.lstrip()
             continue
         if re.search(r"[A-Za-z]-$", out) and re.match(r"^\s*[a-z]", t):
-            # dehyphenate soft line-break hyphens (keep real compounds like 'state-of-the-art' when next is capital)
-            out = out[:-1] + t.lstrip()
+            # Preserve true compound hyphens (e.g., self-attention, two-qubit, low-dose, solid-state) while dehyphenating soft wraps
+            m_pre = re.search(r"([A-Za-z]+)-$", out)
+            m_nxt = re.match(r"^\s*([a-z]+)", t)
+            pre_w = m_pre.group(1).lower() if m_pre else ""
+            nxt_w = m_nxt.group(1).lower() if m_nxt else ""
+            if pre_w in _COMPOUND_HYPHEN_PREFIXES or nxt_w in _COMPOUND_HYPHEN_SUFFIXES:
+                out = out + t.lstrip()
+            else:
+                out = out[:-1] + t.lstrip()
         elif re.search(r"[\u3040-\u30ff\u3400-\u9fff，。；：、）」』】》]$", out) and re.match(r"^\s*[\u3040-\u30ff\u3400-\u9fff（「『【《]", t):
             out = out + t.lstrip()
         else:
@@ -1145,6 +1215,30 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
                     break
             for di in reversed(to_drop):
                 blocks.pop(di)
+    max_page_no = max((int(k) for k in pages_by_no.keys()), default=1)
+    _UNHEADED_REF_START_RE = re.compile(
+        r"^\s*(?:\[\d{1,3}\]|\d{1,3}\.)\s+(?:[A-Z][a-zA-Z\-']{1,24},\s+[A-Z]\.|[A-Z]\.\s+(?:[A-Z]\.\s+)?[A-Z][a-zA-Z\-']{1,24},)"
+    )
+    _UNHEADED_REF_YEAR_RE = re.compile(r"(?:\((?:19|20)\d\d[a-z]?\)|,\s*(?:19|20)\d\d\b|arXiv:|doi:|10\.\d{4,9}/)", re.I)
+
+    def _looks_like_unheaded_ref_cluster(idx_start: int) -> bool:
+        b0 = blocks[idx_start]
+        p0 = int(b0["page"])
+        if p0 < max(2, int(max_page_no * 0.40)):
+            return False
+        t0 = (b0.get("text") or "").strip()
+        if not (_UNHEADED_REF_START_RE.match(t0) and _UNHEADED_REF_YEAR_RE.search(t0)):
+            return False
+        # Confirm at least 1 more bibliographic citation block within the next 4 blocks on the same page
+        hits = 0
+        for nxt in blocks[idx_start + 1 : min(len(blocks), idx_start + 5)]:
+            if int(nxt["page"]) != p0:
+                break
+            nt = (nxt.get("text") or "").strip()
+            if _UNHEADED_REF_START_RE.match(nt) or (re.search(r"(?:^|\s)(?:\[\d{1,3}\]|\d{1,3}\.)\s+[A-Z]", nt) and _UNHEADED_REF_YEAR_RE.search(nt)):
+                hits += 1
+        return hits >= 1
+
     for bi, b in enumerate(blocks):
         lines = b["lines"]
         text = b["text"]
@@ -1159,9 +1253,11 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
         level = None
         size_ok = p.get("source") in ("pymupdf", "pdfplumber")
         # Check real captions BEFORE in_table/in_figure so figure/table captions inside drawing clusters are never swallowed
+        # Exclude TOC / List-of-Figures / List-of-Tables dotted-leader lines ("表 2.1 ... ........ 15")
         is_bare_ref = bool(_BARE_CAP_REF_RE.match(t))
         is_real_caption = bool(
             CAPTION_RE.match(t) and not _CAPTION_PROSE_CONT_RE.match(t)
+            and not re.search(r"\.{4,}|…{2,}|·{4,}", t)
             and (not is_bare_ref or bold or lines[0]["bold"])
             and (
                 bold or lines[0]["bold"]
@@ -1233,6 +1329,11 @@ def classify(blocks, pages_by_no, body_size, first_page_no):
                 in_refs = False
         elif in_refs:
             typ = "reference"
+        elif _looks_like_unheaded_ref_cluster(bi):
+            # Unheaded reference lists (e.g., Nature 'Online content' numbered bibliography, APS/RevTeX rule-separated '[1]' refs)
+            typ = "reference"
+            in_refs = True
+            after_refs = True
         elif sum(1 for l in lines if is_mathy(l)) / len(lines) >= 0.5 or (EQNUM_RE.search(t) and len(t) < 160 and len(re.findall(r"[a-z]{4,}", t)) <= 4):
             typ = "equation"
         elif size < body_size * 0.88 and y0 > H * 0.6 and re.match(r"^\s*([\d*†‡§¶]|[a-z]\s)", t):
@@ -1436,8 +1537,13 @@ def split_line_by_gaps(page_lines_raw):
 
 def _is_non_data_layout_grid(pno: int, rows: list[list[str]]) -> bool:
     """Filter publisher front-matter layout boxes (Elsevier ARTICLE INFO | ABSTRACT, Chinese vol/issue mastheads),
-    TOC dotted-leader pages, and numbered display-equation grids before marking in_table."""
+    single-row chart-axis frames, TOC dotted-leader pages, algorithm boxes, and numbered display-equation grids."""
     if not rows:
+        return True
+    non_empty_rows = [" ".join(str(c or "").strip() for c in r if str(c or "").strip()) for r in rows]
+    non_empty_rows = [s for s in non_empty_rows if s]
+    # A valid data table must have at least 2 non-empty rows (rejects 1-row chart-axis / plot-frame grids)
+    if len(non_empty_rows) < 2:
         return True
     if pno == 1:
         top_txt = " ".join(str(c or "") for r in rows[:3] for c in r)
@@ -1446,14 +1552,19 @@ def _is_non_data_layout_grid(pno: int, rows: list[list[str]]) -> bool:
         if len(rows) <= 3 and re.search(r"第\s*\d+\s*卷.{0,12}第\s*\d+\s*期|Vol\.?\s*\d+.{0,10}No\.?\s*\d+", top_txt, re.I):
             return True
     # Dotted-leader TOC / List of Figures / List of Tables misdetected as multi-column tables
-    non_empty_rows = [" ".join(str(c or "").strip() for c in r if str(c or "").strip()) for r in rows]
-    non_empty_rows = [s for s in non_empty_rows if s]
     if len(non_empty_rows) >= 4:
         dot_leader_rows = sum(1 for s in non_empty_rows if re.search(r"\.{4,}|…{2,}|·{4,}", s))
         if dot_leader_rows >= max(3, int(len(non_empty_rows) * 0.35)):
             return True
-    # Pure display-equation list misdetected as a 2-col table (col 2 is mostly "(1)", "(2)", "(3)"...)
+    # Algorithm / pseudocode boxes with top/bottom rules misdetected as 1-2 col tables (e.g. DDPM Algorithm 1-4)
     n_cols = max((len(r) for r in rows), default=0)
+    if n_cols <= 2:
+        top_joined = " ".join(str(c or "") for r in rows[:3] for c in r)
+        if re.search(r"\bAlgorithm\s*\d+\b", top_joined, re.I) or (
+            len(rows) >= 3 and sum(1 for r in rows if any(re.match(r"^\s*\d+\s*:\s*(?:repeat|for|while|if|return|send|receive|input|output|require|ensure|initialize|until)\b", str(c or ""), re.I) for c in r)) >= 2
+        ):
+            return True
+    # Pure display-equation list misdetected as a 2-col table (col 2 is mostly "(1)", "(2)", "(3)"...)
     if n_cols == 2 and len(rows) >= 3:
         c2 = [str(r[1] or "").strip() for r in rows if len(r) > 1 and str(r[1] or "").strip()]
         if len(c2) >= 2 and sum(1 for x in c2 if re.fullmatch(r"\(\d+[a-z]?\)", x)) >= max(2, int(len(c2) * 0.7)):
@@ -1510,21 +1621,40 @@ def _detect_tables_pdfplumber(path, page_nos, password=None):
         return res, False
 
 
-def detect_tables_pymupdf(path, page_nos, password=None, warnings_out=None):
-    """Use PyMuPDF find_tables (ruled + text strategies) with non-silent diagnostics and pdfplumber fallback."""
+def detect_tables_pymupdf(path, page_nos, password=None, warnings_out=None, pages_by_no=None):
+    """Use PyMuPDF find_tables (with PyMuPDF 2.x ONNX layout disabled, smart page pre-filter & pdfplumber fallback)."""
     res = defaultdict(list)
     ft_err = None
+    _tbl_cap_re = re.compile(r"^\s*(?:extended\s+data\s+|supplementary\s+|supp\.?\s*)?(?:table|tab\.?|附?表)\s*(?:[A-Za-z]?\d+|[IVX]+|[一二三四五六七八九十]+)", re.I)
     try:
         try:
             import pymupdf as fitz
         except Exception:
             import fitz  # type: ignore
+        try:
+            fitz.TOOLS.mupdf_display_errors(False)
+        except Exception:
+            pass
         doc = fitz.open(path)
         if doc.needs_pass:
             doc.authenticate(password or "")
         for pno in page_nos:
+            # Fast pre-filter: skip pages with neither horizontal rules nor table caption, and skip ultra-dense vector plot pages
+            if pages_by_no and pno in pages_by_no:
+                pm = pages_by_no[pno]
+                has_cap = any(_tbl_cap_re.match((ln.get("text") or "").strip()) for ln in (pm.get("lines") or []))
+                n_hrules = len(pm.get("hrules") or [])
+                raw_dc = int(pm.get("drawing_count") or len(pm.get("drawings") or []))
+                if n_hrules < 2 and not has_cap:
+                    continue
+                if raw_dc > 5000 and not has_cap:
+                    continue
+                if raw_dc > 12000:
+                    continue
             page = doc[pno - 1]
             try:
+                tf = page.find_tables(use_layout=False)
+            except TypeError:
                 tf = page.find_tables()
             except Exception as exc:
                 ft_err = f"{type(exc).__name__}: {exc}"
@@ -1544,6 +1674,13 @@ def detect_tables_pymupdf(path, page_nos, password=None, warnings_out=None):
                 clean_rows = [[c if c is not None else "" for c in r] for r in rows]
                 if _is_non_data_layout_grid(pno, clean_rows):
                     continue
+                tbb = list(t.bbox)
+                # Reject uncaptioned plot-internal grid frames sitting inside embedded figure bitmaps on pages without a table caption
+                if pages_by_no and pno in pages_by_no:
+                    pm_c = pages_by_no[pno]
+                    has_cap_c = any(_tbl_cap_re.match((ln.get("text") or "").strip()) for ln in (pm_c.get("lines") or []))
+                    if not has_cap_c and any(inside(tbb, ib, tol=4.0, frac=0.45) for ib in (pm_c.get("images") or [])):
+                        continue
                 filled = sum(1 for r in clean_rows for c in r if c)
                 total = sum(len(r) for r in clean_rows)
                 if total == 0 or filled / total < 0.3:
@@ -1836,16 +1973,15 @@ def parse(path, out_dir, ocr="auto", lang=None, pages_spec=None, dpi=300, max_oc
         sz[round(l["size"], 1)] += len(l["text"])
     body_size = sz.most_common(1)[0][0] if sz else 10.0
 
+    pages_by_no = {p["page"]: p for p in pages}
+
     # ---- tables (ruled) first so their lines are not merged into paragraphs
-    # Skip PyMuPDF find_tables() on ultra-dense vector scatter/phase-portrait pages (>12k primitives) where it can stall 60-90s/page;
-    # any captioned table on such pages falls back in <10ms to column-isolated text alignment with mandatory visual verify.
-    table_cand_pages = [p["page"] for p in pages if p["source"] != "ocr" and int(p.get("drawing_count") or 0) <= 12000]
+    # Pass pages_by_no for fast pre-filter (skips non-table pages & ultra-dense vector scatter-plot pages) and use_layout=False
     tables_by_page = detect_tables_pymupdf(
-        path, table_cand_pages, password, warnings_out=warnings
-    ) if meta.get("backend") == "pymupdf" and table_cand_pages else {}
+        path, [p["page"] for p in pages if p["source"] != "ocr"], password, warnings_out=warnings, pages_by_no=pages_by_no
+    ) if meta.get("backend") == "pymupdf" else {}
     page_gutters = {}
 
-    pages_by_no = {p["page"]: p for p in pages}
     all_blocks = []
     page_info = []
     # Pre-pass: mark in_table / in_figure and detect per-page gutters, then let table/figure-heavy pages

@@ -56,7 +56,7 @@ from pathlib import Path
 # Avoid __pycache__ inside an installed (possibly read-only) skill directory.
 sys.dont_write_bytecode = True
 
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 MAX_PIXELS = 60_000_000          # matches sciparse/pdf_engine raster guard
 DEFAULT_RENDER_DPI = 200
 DEFAULT_CROP_DPI = 220
@@ -300,7 +300,10 @@ def build_doctor_report():
             try:
                 _tp = _tdoc.new_page(width=200, height=200)
                 if hasattr(_tp, "find_tables"):
-                    _tp.find_tables()
+                    try:
+                        _tp.find_tables(use_layout=False)
+                    except TypeError:
+                        _tp.find_tables()
                     table_extract_info = {"available": True, "backend": "pymupdf.find_tables", "error": None}
                 else:
                     table_extract_info = {
@@ -418,6 +421,10 @@ def _fitz_open(pdf, password=None):
     if fitz is None:
         raise VisualError("missing_backend", "PyMuPDF is not installed")
     try:
+        try:
+            fitz.TOOLS.mupdf_display_errors(False)
+        except Exception:
+            pass
         doc = fitz.open(str(pdf))
     except Exception as exc:
         raise VisualError("invalid_pdf", f"PyMuPDF cannot open the PDF: {exc}") from exc
@@ -1062,10 +1069,14 @@ def _detect_page_equation_bands(page, margin=14.0):
 
     draw_boxes = []
     try:
-        for dr in page.get_drawings() or []:
+        raw_drs = (page.get_cdrawings() if hasattr(page, "get_cdrawings") else page.get_drawings()) or []
+        for dr in raw_drs[:5000]:
             r = dr.get("rect")
-            if r is not None and r.y1 >= y_min and r.y0 <= y_max and (r.y1 - r.y0) < H * 0.38:
-                draw_boxes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+            if r is None:
+                continue
+            rx0, ry0, rx1, ry1 = (float(r[0]), float(r[1]), float(r[2]), float(r[3])) if isinstance(r, (tuple, list)) else (float(r.x0), float(r.y0), float(r.x1), float(r.y1))
+            if ry1 >= y_min and ry0 <= y_max and (ry1 - ry0) < H * 0.38:
+                draw_boxes.append((rx0, ry0, rx1, ry1))
     except Exception:
         draw_boxes = []
 
@@ -2015,14 +2026,15 @@ def _refine_figure_bbox_pymupdf(fitz_doc, pno, fig, box, cap_box, other_caps):
                 if (x1 - x0) >= 16.0 and (y1 - y0) >= 14.0 and (x1 - x0) < pw * 0.99 and ph * 0.04 <= y0 and y1 <= ph * 0.96:
                     graphics.append([x0, y0, x1, y1])
         draw_rects = []
-        raw_drs = page.get_drawings() or []
+        raw_drs = (page.get_cdrawings() if hasattr(page, "get_cdrawings") else page.get_drawings()) or []
         for dr in raw_drs[:4500]:
             r = dr.get("rect")
             if r is None:
                 continue
-            w, h = float(r.width), float(r.height)
-            if (w >= 3.0 or h >= 3.0) and w < pw * 0.98 and h < ph * 0.92 and ph * 0.045 <= float(r.y0) and float(r.y1) <= ph * 0.955:
-                draw_rects.append([float(r.x0), float(r.y0), float(r.x1), float(r.y1)])
+            rx0, ry0, rx1, ry1 = (float(r[0]), float(r[1]), float(r[2]), float(r[3])) if isinstance(r, (tuple, list)) else (float(r.x0), float(r.y0), float(r.x1), float(r.y1))
+            w, h = rx1 - rx0, ry1 - ry0
+            if (w >= 3.0 or h >= 3.0) and w < pw * 0.98 and h < ph * 0.92 and ph * 0.045 <= ry0 and ry1 <= ph * 0.955:
+                draw_rects.append([rx0, ry0, rx1, ry1])
 
         # Check if a wide graphic sits directly above this caption (full-width figure with short caption)
         wide_above = any(
@@ -2107,13 +2119,13 @@ def _refine_table_crop_pymupdf(fitz_doc, pno, tbbox, top_y, bot_y, W, H):
         tx0, ty0, tx1, ty1 = [float(v) for v in tbbox]
         tw = max(1.0, tx1 - tx0)
         hlines = []
-        raw_drs = page.get_drawings() or []
+        raw_drs = (page.get_cdrawings() if hasattr(page, "get_cdrawings") else page.get_drawings()) or []
         if len(raw_drs) <= 12000:
             for dr in raw_drs[:5000]:
                 r = dr.get("rect")
                 if r is None:
                     continue
-                x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+                x0, y0, x1, y1 = (float(r[0]), float(r[1]), float(r[2]), float(r[3])) if isinstance(r, (tuple, list)) else (float(r.x0), float(r.y0), float(r.x1), float(r.y1))
                 w, h = x1 - x0, y1 - y0
                 if w >= max(45.0, tw * 0.45) and h <= 3.5 and y0 >= H * 0.04 and y1 <= H * 0.96:
                     ov = min(x1, tx1) - max(x0, tx0)
